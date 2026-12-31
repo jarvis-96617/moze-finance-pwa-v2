@@ -201,33 +201,17 @@
       });
     });
 
-    /* 電腦版鍵盤快捷鍵（僅在未聚焦輸入框且未鎖定時生效；彈窗 Esc 由 core.js 統一處理避免雙重關閉） */
+    /* 電腦版鍵盤快捷鍵（僅在未聚焦輸入框且未鎖定時生效；Esc 關閉由 core.js 統一單層處理避免雙重關閉） */
     document.addEventListener("keydown", function (e) {
+      if (e.defaultPrevented) return;
       if ($("lock-screen")) return;
       if (document.documentElement.getAttribute("data-device") !== "desktop") return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Escape") return;
 
       var activeEl = document.activeElement;
       var tag = activeEl ? activeEl.tagName : "";
       var typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (activeEl && activeEl.isContentEditable);
-
-      if (e.key === "Escape") {
-        // 若有開啟中的 [role="dialog"]，交由 core.js 統一關閉最上層彈窗，避免連關兩層
-        if (document.querySelector('[role="dialog"]:not(.hidden)')) return;
-        var projPage = $("project-page");
-        if (projPage && !projPage.classList.contains("hidden")) {
-          projPage.classList.add("hidden");
-          e.preventDefault();
-          return;
-        }
-        var notifPage = $("notif-page");
-        if (notifPage && !notifPage.classList.contains("hidden")) {
-          notifPage.classList.add("hidden");
-          e.preventDefault();
-          return;
-        }
-        return;
-      }
 
       if (typing) return;
       if (document.querySelector('[role="dialog"]:not(.hidden)')) return;

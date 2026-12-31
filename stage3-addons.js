@@ -318,7 +318,9 @@ function askBatchAccountMapping(suggestions, existingAccs) {
 
     document.body.appendChild(wrap);
     let settled = false;
-    const onKey = (ev) => { if (ev.key === "Escape") finish(null); };
+    const onKey = (ev) => {
+      if (ev.key === "Escape" && !document.getElementById("lock-screen")) finish(null);
+    };
     const obs = new MutationObserver(() => {
       if (wrap.classList.contains("hidden") || !wrap.isConnected) finish(null);
     });
@@ -418,7 +420,9 @@ function askConfirmSuspectDuplicates(suspectItems) {
 
     document.body.appendChild(wrap);
     let settled = false;
-    const onKey = (ev) => { if (ev.key === "Escape") finish(null); };
+    const onKey = (ev) => {
+      if (ev.key === "Escape" && !document.getElementById("lock-screen")) finish(null);
+    };
     const obs = new MutationObserver(() => {
       if (wrap.classList.contains("hidden") || !wrap.isConnected) finish(null);
     });
@@ -1187,10 +1191,14 @@ function bindCsvEvents() {
         };
 
         if (shouldRecalc && importMode === "rebuild") {
-          const myEmail = (freshState.currentUser?.email || auth.currentUser?.email || "").toLowerCase();
-          const sharedPool = Array.isArray(freshState.allSharedTx) ? freshState.allSharedTx : (freshState.sharedTx || []);
+          if (targetYm) {
+            try { await window.__FINANCE_APP__?.ensureAllSharedBooksMonthLoaded?.(targetYm); } catch (e) {}
+          }
+          const latestState = window.__FINANCE_APP__.getState();
+          const myEmail = (latestState.currentUser?.email || auth.currentUser?.email || "").toLowerCase();
+          const sharedPool = Array.isArray(latestState.allSharedTx) ? latestState.allSharedTx : (latestState.sharedTx || []);
           const allRelevantTx = [
-            ...(freshState.personalTx || []),
+            ...(latestState.personalTx || []),
             ...sharedPool.filter(t => myEmail && (t.payerEmail || "").toLowerCase() === myEmail)
           ];
           const preMonthSnaps = computePreMonthSnapshots(

@@ -1,19 +1,19 @@
 const CACHE_PREFIX = "finance-pwa-v2-";
-const CACHE_NAME = CACHE_PREFIX + "4";
+const CACHE_NAME = CACHE_PREFIX + "5";
 const CDN_CACHE = "finance-cdn-v2";
 const CORE_ASSETS = [
   "./index.html",
   "./manifest.json",
   "./js/utils.js?v=2",
   "./js/core.js?v=5",
-  "./quick-entry.js?v=45",
-  "./stage3-addons.js?v=44",
+  "./quick-entry.js?v=46",
+  "./stage3-addons.js?v=45",
   "./features.js?v=8",
   "./modern-theme.css?v=25",
   "./themes.css?v=3",
   "./responsive-shell.css?v=3",
   "./themes.js?v=1",
-  "./layout.js?v=4",
+  "./layout.js?v=5",
   "./push-config.js?v=1",
   "./tailwind.css?v=1",
   "./icon-192x192.png",

@@ -900,17 +900,26 @@ async function cascadeTxDeltaDiff(oldTx, newTx, state, bookId) {
   }
   const hasOld = !!(oldYm && Object.keys(oldDeltas).length);
   const hasNew = !!(newYm && Object.keys(newDeltas).length);
-  if (hasOld) {
+  if (hasOld && hasNew) {
+    let touched = 0;
     const neg = {};
     Object.entries(oldDeltas).forEach(([k, v]) => { if (Math.abs(v) >= 0.005) neg[k] = round2(-v); });
     if (Object.keys(neg).length) {
-      await cascadeFn(oldTx.date, neg, hasNew ? { skipCloudSave: true } : {});
+      touched += (await cascadeFn(oldTx.date, neg, { skipCloudSave: true })) || 0;
     }
+    touched += (await cascadeFn(newTx.date, newDeltas, { skipCloudSave: true })) || 0;
+    if (touched > 0) {
+      await window.__FINANCE_APP__?.saveOverview?.();
+    }
+    return;
+  }
+  if (hasOld) {
+    const neg = {};
+    Object.entries(oldDeltas).forEach(([k, v]) => { if (Math.abs(v) >= 0.005) neg[k] = round2(-v); });
+    if (Object.keys(neg).length) await cascadeFn(oldTx.date, neg);
   }
   if (hasNew) {
     await cascadeFn(newTx.date, newDeltas);
-  } else if (hasOld) {
-    // 單邊已被上面的 cascadeFn 存過；若 neg 為空則不需再存
   }
 }
 
