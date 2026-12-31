@@ -2694,13 +2694,45 @@ function openAppManualModal(initialTab = "beginner") {
           </div>
         </div>
 
-        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
-          <div class="font-bold text-sm text-cyan-400">步驟二：在 iPhone 建立去識別化「VALT 記帳提醒」捷徑</div>
-          <ol class="list-decimal pl-4 space-y-1 text-slate-300">
-            <li>開啟 iPhone 內建「<b>捷徑</b>」App → 點右上角「<b>＋</b>」新增捷徑，命名為 <code>VALT 記帳提醒</code>（完全純淨無第三方字樣）。</li>
-            <li><b>通知欄快速提醒（必備）</b>：加入「<b>顯示通知</b>」動作，標題填 <code>VALT 記帳提醒</code>，內容帶入「捷徑輸入（交易金額／商家）」，並於點選通知後加入「<b>打開 URL</b>」貼上上方 <b>VALT 網址</b>。</li>
-            <li><b>自動寫入草稿箱（選配進階）</b>：若已設定 GAS 接收端點，再加入「<b>取得 URL 內容</b>」（方法選 <code>POST</code>、主體選 <code>JSON</code>），欄位填入上方複製的 <code>uid</code>、<code>token</code>、<code>rawText</code>（通知內容）與 <code>sourceApp</code>（如 Apple Pay / 銀行App / LINE）。</li>
-          </ol>
+        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-2">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="font-bold text-sm text-cyan-400">步驟二：快速佈置「VALT 記帳提醒」捷徑（兩種方式擇一）</div>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/25 space-y-1.5">
+            <div class="font-bold text-indigo-300 text-xs">方式 A｜下載去識別化捷徑範本（有 Mac 者 10 秒產出親友一鍵連結）</div>
+            <div class="text-[11px] text-slate-300">已內建 <b>4 題匯入問答精靈</b>（親友匯入時自動引導貼上自己的 UID／Token），零第三方字樣。因 iOS 15+ 規定 <code>.shortcut</code> 須經 Apple 簽署，下載後在 Mac 雙擊開啟並「分享 → 拷貝 iCloud 連結」即可分給親友一鍵安裝。</div>
+            <div class="flex flex-wrap gap-2 pt-0.5">
+              <a href="./shortcuts/VALT-Quick-Record.shortcut" download="VALT-Quick-Record.shortcut" class="px-3 py-1.5 rounded-xl btn-primary font-bold text-[11px] inline-flex items-center gap-1">⬇ 下載 VALT 捷徑範本 (.shortcut)</a>
+              <button type="button" id="manual-copy-sign-cmd" class="px-3 py-1.5 rounded-xl btn-secondary font-bold text-[11px]">複製 Mac 簽署指令</button>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-slate-900/45 border space-y-1.5">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div class="font-bold text-emerald-300 text-xs">方式 B｜iPhone 直接照著點 4 格積木（無需電腦，60 秒完成）</div>
+              <a href="shortcuts://create-shortcut" class="px-2.5 py-1 rounded-lg btn-secondary font-bold text-[11px] text-cyan-400">開啟 iPhone 捷徑編輯器 ↗</a>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+              <div class="p-2 rounded-lg bg-slate-800/70 border border-slate-700/60">
+                <div class="font-bold text-cyan-300">積木 1｜顯示通知</div>
+                <div class="text-slate-300 mt-0.5">標題填 <code>VALT 記帳提醒</code>，內容點選「捷徑輸入」（收到刷卡立刻在通知欄跳出）。</div>
+              </div>
+              <div class="p-2 rounded-lg bg-slate-800/70 border border-slate-700/60">
+                <div class="font-bold text-cyan-300">積木 2｜URL</div>
+                <div class="text-slate-300 mt-0.5">貼上步驟一複製的 <b>VALT 網址</b>。</div>
+              </div>
+              <div class="p-2 rounded-lg bg-slate-800/70 border border-slate-700/60">
+                <div class="font-bold text-cyan-300">積木 3｜打開 URL</div>
+                <div class="text-slate-300 mt-0.5">自動承接積木 2 的 URL，點通知直接開啟 VALT 記帳。</div>
+              </div>
+              <div class="p-2 rounded-lg bg-slate-800/70 border border-slate-700/60">
+                <div class="font-bold text-amber-300">積木 4｜取得 URL 內容（選配草稿箱）</div>
+                <div class="text-slate-300 mt-0.5">有設 GAS 時加入：方法 <code>POST</code>、主體 <code>JSON</code>，填入步驟一的 <code>uid</code>、<code>token</code>、<code>rawText</code>。</div>
+              </div>
+            </div>
+            <div class="text-[11px] text-slate-400">💡 做好後點捷徑右上角「分享 → 拷貝 iCloud 連結」，即可直接傳給 10 位親友一鍵匯入！</div>
+          </div>
         </div>
 
         <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
@@ -2728,6 +2760,7 @@ function openAppManualModal(initialTab = "beginner") {
       body.querySelector("#manual-copy-uid")?.addEventListener("click", () => copyText(myUid, "UID"));
       body.querySelector("#manual-copy-token")?.addEventListener("click", () => copyText(myToken, "iOS 捷徑專屬 Token"));
       body.querySelector("#manual-copy-url")?.addEventListener("click", () => copyText(appUrl, "VALT 網址"));
+      body.querySelector("#manual-copy-sign-cmd")?.addEventListener("click", () => copyText("shortcuts sign --mode anyone --input VALT-Quick-Record.shortcut --output VALT-Quick-Record-signed.shortcut", "Mac 簽署指令"));
       body.querySelector("#manual-copy-json")?.addEventListener("click", () => {
         const cfg = JSON.stringify({
           uid: myUid,
