@@ -1,7 +1,7 @@
 /* ============================================================
-   responsive-shell.css — 電腦版 / 手機版雙介面架構
-   透過 html[data-device="desktop" | "mobile"] 精準切換，
-   支援自動偵測 (>=1024px) 與手動切換，完整繼承 10 組配色與日/夜主題。
+   responsive-shell.css — 電腦版一頁式工作台 / 手機版舒適單手雙介面
+   - 手機端精準調校 iPhone 16 Pro（2622×1206 @3x = 402×874 CSS px）安全區與黃金閱讀比例
+   - 電腦端精準適配 FHD / QHD / 4K（3840×2160 含 100%~200% 系統縮放）一頁式單屏佈局
    ============================================================ */
 
 /* ---------- 0. 通用基礎與手機模式預設 ---------- */
@@ -15,25 +15,99 @@
   display: none;
 }
 
-/* 手機模式（<1024px 或手動鎖定 mobile）：保持原有 MOZE 單手拇指操作介面 */
+/* 手機模式（<1024px 或手動鎖定 mobile）：iPhone 16 Pro (402×874) 黃金舒適閱讀與單手操作 */
 html[data-device="mobile"] #desktop-sidebar {
   display: none !important;
 }
 html[data-device="mobile"] body #app {
-  max-width: 480px !important;
+  max-width: 440px !important;
   margin-left: auto !important;
   margin-right: auto !important;
   width: 100% !important;
-  padding-bottom: 6.8rem !important;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 6.4rem) !important;
+}
+html[data-device="mobile"] body header.sticky {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 8px) !important;
+  padding-left: 14px !important;
+  padding-right: 14px !important;
+  padding-bottom: 8px !important;
+}
+html[data-device="mobile"] body main {
+  padding-top: 8px !important;
+  padding-left: 14px !important;
+  padding-right: 14px !important;
+  padding-bottom: 12px !important;
+}
+html[data-device="mobile"] #txt-current-month {
+  font-size: 14.5px !important;
+}
+html[data-device="mobile"] #btn-book-picker {
+  max-width: 132px !important;
+  height: 32px !important;
+  font-size: 12px !important;
+}
+/* 頂部月支出摘要卡：在 460ppi 手機螢幕不顯大也不顯小 */
+html[data-device="mobile"] body #sticky-month-summary {
+  padding: 10px 14px !important;
+}
+html[data-device="mobile"] #sticky-month-summary .kpi-lbl {
+  font-size: 11.5px !important;
+}
+html[data-device="mobile"] body #txt-month-expense {
+  font-size: 1.42rem !important;
+  line-height: 1.15 !important;
+}
+html[data-device="mobile"] #txt-month-income,
+html[data-device="mobile"] #txt-month-net {
+  font-size: 13px !important;
+}
+/* 手機首頁事件卡與日曆：清楚好點、不過大佔畫面 */
+html[data-device="mobile"] #home-cards .home-card {
+  padding: 8px 10px !important;
+}
+html[data-device="mobile"] #home-cards .home-card-head {
+  font-size: 11.5px !important;
+}
+html[data-device="mobile"] #home-cards .home-card-main {
+  font-size: 13px !important;
+}
+html[data-device="mobile"] #moze-calendar-card {
+  padding: 10px 12px !important;
+}
+html[data-device="mobile"] #moze-calendar-card .cal-week-header {
+  font-size: 11.5px !important;
+}
+html[data-device="mobile"] #moze-calendar-card .cal-day-btn {
+  height: 38px !important;
+  border-radius: 10px !important;
+  font-size: 12.5px !important;
+}
+/* 手機明細列：14px 標題 + 11.5px 副標 + 34px 圓標，視覺節奏最舒服 */
+html[data-device="mobile"] #tx-list .swipe-row-content {
+  padding: 10px 12px !important;
+  gap: 10px !important;
+}
+html[data-device="mobile"] #tx-list .tx-cat-avatar {
+  width: 34px !important;
+  height: 34px !important;
+  font-size: 12px !important;
+}
+html[data-device="mobile"] #tx-list .swipe-row-content .text-sm {
+  font-size: 14px !important;
+  line-height: 1.3 !important;
+}
+html[data-device="mobile"] #tx-list .swipe-row-content .text-xs {
+  font-size: 11.5px !important;
+  line-height: 1.35 !important;
 }
 html[data-device="mobile"] body #mobile-bottom-nav {
   display: grid !important;
-  left: 12px !important;
-  right: 12px !important;
+  left: 14px !important;
+  right: 14px !important;
   top: auto !important;
   bottom: calc(env(safe-area-inset-bottom, 0px) + 10px) !important;
   width: auto !important;
-  max-width: 448px !important;
+  max-width: 412px !important;
   margin: 0 auto !important;
   flex-direction: row !important;
   border-radius: 30px !important;
@@ -47,7 +121,8 @@ html[data-device="mobile"] body #mobile-bottom-nav > div.flex {
   padding-bottom: 0 !important;
 }
 html[data-device="mobile"] body #mobile-bottom-nav .tabbar-item {
-  padding: 7px 4px !important;
+  padding: 6px 4px !important;
+  font-size: 11px !important;
 }
 html[data-device="mobile"] body #qe-center-fan-btn {
   margin: -12px auto 0 auto !important;
@@ -74,13 +149,13 @@ html[data-device="mobile"] body #project-page,
 html[data-device="mobile"] body #notif-page {
   left: 0 !important;
 }
-html[data-device="mobile"] body main,
-html[data-device="mobile"] body header.sticky {
-  padding-left: 10px !important;
-  padding-right: 10px !important;
-}
-/* 375px 小螢幕手機頂部防擠壓 */
-@media (max-width: 390px) {
+/* 385px 以下小螢幕手機頂部防擠壓（不影響 iPhone 16 Pro 402px） */
+@media (max-width: 385px) {
+  html[data-device="mobile"] body header.sticky,
+  html[data-device="mobile"] body main {
+    padding-left: 10px !important;
+    padding-right: 10px !important;
+  }
   html[data-device="mobile"] #btn-book-picker {
     max-width: 106px !important;
     padding-left: 8px !important;
@@ -93,8 +168,49 @@ html[data-device="mobile"] body header.sticky {
 
 /* ============================================================
    1. 電腦版模式（html[data-device="desktop"]）
-   完整桌面財務工作台：左側固定導覽欄 + 頂部寬幅工作列 + 多欄內容佈局
+   一頁式全螢幕工作台（100dvh 零外層捲軸 + 4K 3840×2160 自適應比例）
    ============================================================ */
+
+html[data-device="desktop"] {
+  --desk-sidebar-w: 248px;
+  --desk-max-w: 1560px;
+  --desk-left-w: 356px;
+}
+
+/* 1080p / 4K@200% 縮放 (1920×1080 CSS px) */
+@media (min-width: 1680px) {
+  html[data-device="desktop"] {
+    --desk-sidebar-w: 260px;
+    --desk-max-w: 1840px;
+    --desk-left-w: 392px;
+  }
+}
+
+/* QHD / 4K@150% 縮放 (2560×1440 CSS px) */
+@media (min-width: 2200px) {
+  html[data-device="desktop"] {
+    font-size: 17px;
+    --desk-sidebar-w: 278px;
+    --desk-max-w: 2380px;
+    --desk-left-w: 432px;
+  }
+  html[data-device="desktop"] #auth-screen .auth-panel {
+    max-width: 440px;
+  }
+}
+
+/* Native 4K / 4K@100%~125% 縮放 (3072×1728 ~ 3840×2160 CSS px) */
+@media (min-width: 3000px) {
+  html[data-device="desktop"] {
+    font-size: 19px;
+    --desk-sidebar-w: 312px;
+    --desk-max-w: 3200px;
+    --desk-left-w: 492px;
+  }
+  html[data-device="desktop"] #auth-screen .auth-panel {
+    max-width: 480px;
+  }
+}
 
 html[data-device="desktop"] body {
   overflow-x: hidden;
@@ -125,13 +241,11 @@ html[data-device="desktop"] .desk-only {
 html[data-device="desktop"] .mobile-only {
   display: none !important;
 }
-
-/* 隱藏手機底部膠囊列與扇形提示 */
 html[data-device="desktop"] body #mobile-bottom-nav {
   display: none !important;
 }
 
-/* ---------- 1.1 左側固定工作台側邊欄 (252px) ---------- */
+/* ---------- 1.1 左側固定工作台側邊欄 ---------- */
 html[data-device="desktop"] #desktop-sidebar {
   display: flex !important;
   flex-direction: column;
@@ -139,14 +253,14 @@ html[data-device="desktop"] #desktop-sidebar {
   top: 0;
   left: 0;
   bottom: 0;
-  width: 252px;
+  width: var(--desk-sidebar-w);
   z-index: 41;
-  padding: 20px 14px 16px;
+  padding: 18px 14px 16px;
   background: var(--glass-strong);
   border-right: 1px solid var(--line);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
   backdrop-filter: blur(22px) saturate(140%);
-  gap: 14px;
+  gap: 12px;
   overflow-y: auto;
 }
 
@@ -154,7 +268,7 @@ html[data-device="desktop"] #desktop-sidebar {
   display: flex;
   align-items: center;
   gap: 11px;
-  padding: 2px 6px 6px;
+  padding: 2px 6px 4px;
 }
 .desk-brand-logo {
   width: 38px;
@@ -164,14 +278,14 @@ html[data-device="desktop"] #desktop-sidebar {
   flex-shrink: 0;
 }
 .desk-brand-title {
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 900;
   letter-spacing: .04em;
   line-height: 1.15;
   color: var(--ink);
 }
 .desk-brand-sub {
-  font-size: 11px;
+  font-size: 0.7rem;
   font-weight: 600;
   color: var(--ink-3);
   margin-top: 1px;
@@ -183,9 +297,9 @@ html[data-device="desktop"] #desktop-sidebar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 11px 14px;
+  padding: 10px 14px;
   border-radius: 14px;
-  font-size: 13.5px;
+  font-size: 0.85rem;
   font-weight: 800;
   cursor: pointer;
 }
@@ -202,7 +316,7 @@ html[data-device="desktop"] #desktop-sidebar {
   height: 20px;
   padding: 0 6px;
   border-radius: 6px;
-  font-size: 10.5px;
+  font-size: 0.66rem;
   font-weight: 700;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   background: rgba(255, 255, 255, .18);
@@ -227,7 +341,7 @@ html[data-device="desktop"] #desktop-sidebar {
   gap: 3px;
 }
 .desk-nav-label {
-  font-size: 10.5px;
+  font-size: 0.66rem;
   font-weight: 800;
   letter-spacing: .06em;
   text-transform: uppercase;
@@ -245,7 +359,7 @@ html[data-device="desktop"] #desktop-sidebar .tabbar-item,
   gap: 10px;
   padding: 9px 12px !important;
   border-radius: 12px !important;
-  font-size: 13.5px !important;
+  font-size: 0.85rem !important;
   font-weight: 700;
   color: var(--ink-2);
   background: transparent;
@@ -278,7 +392,7 @@ html[data-device="desktop"] #desktop-sidebar .tabbar-item svg,
   border-radius: 999px;
   background: var(--red);
   color: #fff;
-  font-size: 10.5px;
+  font-size: 0.66rem;
   font-weight: 800;
   display: inline-flex;
   align-items: center;
@@ -297,7 +411,7 @@ html[data-device="desktop"] #desktop-sidebar .tabbar-item svg,
   border-radius: 12px;
   background: var(--slate-bg);
   border: 1px solid var(--line);
-  font-size: 12px;
+  font-size: 0.78rem;
   font-weight: 700;
   color: var(--ink-2);
   cursor: pointer;
@@ -312,11 +426,11 @@ html[data-device="desktop"] #desktop-sidebar .tabbar-item svg,
 
 .desk-sidebar-footer {
   margin-top: auto;
-  padding-top: 12px;
+  padding-top: 10px;
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 .desk-mode-seg {
   display: grid;
@@ -330,7 +444,7 @@ html[data-device="desktop"] #desktop-sidebar .tabbar-item svg,
 .desk-mode-seg button {
   padding: 5px 4px;
   border-radius: 8px;
-  font-size: 11px;
+  font-size: 0.72rem;
   font-weight: 700;
   color: var(--ink-3);
   background: transparent;
@@ -344,28 +458,29 @@ html[data-device="desktop"] #desktop-sidebar .tabbar-item svg,
   box-shadow: 0 2px 6px rgba(15, 23, 42, .08);
 }
 .desk-shortcuts-hint {
-  font-size: 10.5px;
-  line-height: 1.5;
+  font-size: 0.68rem;
+  line-height: 1.45;
   color: var(--ink-4);
   padding: 0 4px;
 }
 
-/* ---------- 1.2 桌面主工作區容器 ---------- */
+/* ---------- 1.2 桌面一頁式主工作區容器 ---------- */
 html[data-device="desktop"] body #app {
   max-width: none !important;
-  margin-left: 252px !important;
+  margin-left: var(--desk-sidebar-w) !important;
   margin-right: 0 !important;
-  width: calc(100% - 252px) !important;
-  min-height: 100vh;
-  padding-bottom: 36px !important;
+  width: calc(100% - var(--desk-sidebar-w)) !important;
+  min-height: 100dvh;
+  padding-bottom: 24px !important;
 }
 
 html[data-device="desktop"] body header.sticky {
-  padding: 14px 28px 14px !important;
+  padding: 12px 28px 12px !important;
   border-bottom: 1px solid var(--line);
+  flex: 0 0 auto;
 }
 html[data-device="desktop"] body header.sticky > div {
-  max-width: 1260px;
+  max-width: var(--desk-max-w);
   margin-left: auto;
   margin-right: auto;
   width: 100%;
@@ -379,24 +494,24 @@ html[data-device="desktop"] #desk-page-title-wrap {
   min-width: 0;
 }
 html[data-device="desktop"] #desk-page-title {
-  font-size: 18px;
+  font-size: 1.15rem;
   font-weight: 900;
   letter-spacing: -.02em;
   color: var(--ink);
   white-space: nowrap;
 }
 html[data-device="desktop"] #desk-page-sub {
-  font-size: 12px;
+  font-size: 0.76rem;
   font-weight: 600;
   color: var(--ink-4);
   white-space: nowrap;
 }
 html[data-device="desktop"] #txt-current-month {
-  font-size: 15px !important;
+  font-size: 0.95rem !important;
   min-width: 96px;
 }
 html[data-device="desktop"] #btn-book-picker {
-  max-width: 210px !important;
+  max-width: 220px !important;
   height: 34px !important;
   padding: 0 12px !important;
 }
@@ -405,14 +520,14 @@ html[data-device="desktop"] .avatar-btn {
   height: 34px;
 }
 
-/* 3 欄橫向 KPI 指標條（桌面版取代手機擠壓式兩側卡片） */
+/* 3 欄橫向 KPI 指標條（精簡緊湊，保留最大主畫面空間） */
 html[data-device="desktop"] body #sticky-month-summary {
   display: grid !important;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   align-items: stretch !important;
   gap: 0 !important;
-  padding: 12px 20px !important;
-  margin-top: 10px;
+  padding: 10px 20px !important;
+  margin-top: 8px;
 }
 html[data-device="desktop"] #sticky-month-summary .kpi-side-wrap {
   display: contents !important;
@@ -422,7 +537,7 @@ html[data-device="desktop"] #sticky-month-summary .kpi-card {
   flex-direction: column;
   justify-content: center;
   text-align: left !important;
-  padding: 2px 18px;
+  padding: 1px 18px;
 }
 html[data-device="desktop"] #sticky-month-summary .kpi-expense {
   padding-left: 2px;
@@ -433,18 +548,18 @@ html[data-device="desktop"] #sticky-month-summary .kpi-net {
 }
 html[data-device="desktop"] #sticky-month-summary .kpi-lbl {
   display: block;
-  font-size: 11px;
+  font-size: 0.72rem;
   font-weight: 700;
   color: var(--ink-3);
-  margin-bottom: 3px;
+  margin-bottom: 2px;
 }
 html[data-device="desktop"] #txt-month-expense {
-  font-size: 1.55rem !important;
+  font-size: 1.48rem !important;
   line-height: 1.15;
 }
 html[data-device="desktop"] #txt-month-income,
 html[data-device="desktop"] #txt-month-net {
-  font-size: 1.35rem !important;
+  font-size: 1.3rem !important;
   font-weight: 800;
   letter-spacing: -.02em;
   line-height: 1.2;
@@ -452,18 +567,128 @@ html[data-device="desktop"] #txt-month-net {
 
 /* 桌面主內容區 */
 html[data-device="desktop"] body main {
-  padding: 18px 28px 36px !important;
-  max-width: 1316px;
+  padding: 16px 28px 18px !important;
+  max-width: calc(var(--desk-max-w) + 56px);
   width: 100%;
   margin: 0 auto;
 }
 
-/* ---------- 1.3 分頁 1：明細與日曆（左 356px 日曆與事件 + 右寬幅明細工作台） ---------- */
+/* 一頁式視窗鎖定（桌面高度 >= 680px 時啟用，整頁零外層捲軸，內容面板內部獨立平滑捲動） */
+@media (min-height: 680px) {
+  html[data-device="desktop"],
+  html[data-device="desktop"] body {
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  html[data-device="desktop"] body #app {
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100dvh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 0 !important;
+  }
+  html[data-device="desktop"] body main {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  html[data-device="desktop"] body #tab-ledger:not(.hidden) {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
+  }
+  html[data-device="desktop"] body #tab-ledger:not(.hidden):has(> #starter-setup-banner:not(.hidden)),
+  html[data-device="desktop"] body #tab-ledger:not(.hidden):has(> #shared-balance-bar:not(.hidden)) {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  html[data-device="desktop"] body #tab-ledger:not(.hidden):has(> #starter-setup-banner:not(.hidden)):has(> #shared-balance-bar:not(.hidden)) {
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+  html[data-device="desktop"] #ledger-left-pane {
+    position: static !important;
+    top: auto !important;
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  html[data-device="desktop"] #ledger-right-pane {
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+  html[data-device="desktop"] #ledger-filter-card {
+    flex: 0 0 auto;
+  }
+  html[data-device="desktop"] #ledger-list-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  html[data-device="desktop"] #ledger-list-wrap > :first-child {
+    flex: 0 0 auto;
+  }
+  html[data-device="desktop"] #tx-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 6px;
+    padding-bottom: 12px;
+  }
+  html[data-device="desktop"] body #tab-stats:not(.hidden) {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    align-content: start;
+  }
+  html[data-device="desktop"] body #tab-assets:not(.hidden) {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow: hidden;
+  }
+  html[data-device="desktop"] #tab-assets.space-y-2 > * + * {
+    margin-top: 0 !important;
+  }
+  html[data-device="desktop"] #tab-assets > .glass-card:first-child {
+    flex: 0 0 auto;
+  }
+  html[data-device="desktop"] #tab-assets > .asset-sub-panel:not(.hidden) {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 6px;
+    padding-bottom: 12px;
+  }
+  html[data-device="desktop"] body #tab-more:not(.hidden) {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    align-content: start;
+    padding-bottom: 12px;
+  }
+}
+
+/* ---------- 1.3 分頁 1：明細與日曆（左日曆與事件 + 右寬幅獨立捲動明細） ---------- */
 html[data-device="desktop"] body #tab-ledger:not(.hidden) {
   display: grid !important;
-  grid-template-columns: 356px minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
+  grid-template-columns: var(--desk-left-w) minmax(0, 1fr);
+  gap: 18px;
 }
 html[data-device="desktop"] body #tab-ledger.space-y-2 > * + * {
   margin-top: 0 !important;
@@ -476,9 +701,9 @@ html[data-device="desktop"] #ledger-left-pane {
   grid-column: 1 !important;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   position: sticky;
-  top: 158px;
+  top: 152px;
 }
 /* 桌面左欄把日曆放在最上方、三張事件摘要卡排在日曆下方 */
 html[data-device="desktop"] #ledger-left-pane #moze-calendar-card {
@@ -493,8 +718,8 @@ html[data-device="desktop"] #ledger-left-pane #home-cards {
   padding: 0 !important;
 }
 html[data-device="desktop"] #home-cards .home-card {
-  padding: 11px 13px !important;
-  gap: 4px !important;
+  padding: 10px 13px !important;
+  gap: 3px !important;
 }
 html[data-device="desktop"] #home-cards .home-card:hover {
   border-color: var(--tint-accent-b);
@@ -504,9 +729,9 @@ html[data-device="desktop"] #home-cards .home-card-note {
   display: block !important;
 }
 html[data-device="desktop"] #moze-calendar-card .cal-day-btn {
-  height: 42px;
+  height: 40px;
   border-radius: 11px;
-  font-size: 13px;
+  font-size: 0.82rem;
   cursor: pointer;
 }
 html[data-device="desktop"] #moze-calendar-card .cal-day-btn:not(.selected):hover {
@@ -522,7 +747,7 @@ html[data-device="desktop"] #ledger-right-pane {
   grid-row: auto !important;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 /* 桌面搜尋列常駐顯示，與篩選分類併排 */
@@ -531,7 +756,7 @@ html[data-device="desktop"] #ledger-filter-card {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 14px !important;
+  padding: 9px 14px !important;
 }
 html[data-device="desktop"] #ledger-filter-card.space-y-1\.5 > * + * {
   margin-top: 0 !important;
@@ -539,13 +764,13 @@ html[data-device="desktop"] #ledger-filter-card.space-y-1\.5 > * + * {
 html[data-device="desktop"] #tx-search-wrap {
   display: block !important;
   flex: 1 1 260px;
-  max-width: 380px;
+  max-width: 420px;
   border-bottom: 0 !important;
   padding-bottom: 0 !important;
   order: 2;
 }
 html[data-device="desktop"] #tx-search-wrap input {
-  font-size: 13px !important;
+  font-size: 0.82rem !important;
   padding: 7px 10px 7px 32px !important;
 }
 html[data-device="desktop"] #tx-search-wrap svg {
@@ -559,7 +784,7 @@ html[data-device="desktop"] #btn-toggle-search {
   display: none !important;
 }
 
-/* 桌面交易列：滑鼠懸停效果 + 直接點擊編輯/刪除按鈕（取代觸控左右滑動） */
+/* 桌面交易列：滑鼠懸停效果 + 直接點擊編輯/刪除按鈕 */
 html[data-device="desktop"] #ledger-list-wrap {
   border-top: 0 !important;
   padding-top: 0 !important;
@@ -568,7 +793,7 @@ html[data-device="desktop"] .swipe-action-bg {
   display: none !important;
 }
 html[data-device="desktop"] .swipe-row-content {
-  padding: 11px 14px !important;
+  padding: 10px 14px !important;
   cursor: pointer;
   transition: background-color .14s ease, border-color .14s ease, transform .12s ease;
 }
@@ -614,7 +839,7 @@ html[data-device="desktop"] .swipe-row-wrap:focus-within .tx-desk-actions {
   color: var(--red);
 }
 
-/* ---------- 1.4 分頁 2：統計分析（2 欄寬幅圖表網格） ---------- */
+/* ---------- 1.4 分頁 2：統計分析（寬螢幕三圖同排一頁看完） ---------- */
 html[data-device="desktop"] body #tab-stats:not(.hidden) {
   max-width: none !important;
   display: grid;
@@ -631,17 +856,25 @@ html[data-device="desktop"] body #tab-stats > .glass-card {
 html[data-device="desktop"] body #tab-stats > .glass-card:last-child {
   grid-column: 1 / -1;
 }
+@media (min-width: 1680px) {
+  html[data-device="desktop"] body #tab-stats:not(.hidden) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  html[data-device="desktop"] body #tab-stats > .glass-card:last-child {
+    grid-column: auto;
+  }
+}
 
 /* ---------- 1.5 分頁 3：資產管理（寬幅多欄儀表板） ---------- */
 html[data-device="desktop"] body #tab-assets:not(.hidden) {
   max-width: none !important;
 }
 html[data-device="desktop"] #tab-assets > .glass-card:first-child {
-  max-width: 560px;
+  max-width: 600px;
 }
 html[data-device="desktop"] #assets-list {
   display: grid !important;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 14px;
   column-count: auto !important;
 }
@@ -674,20 +907,30 @@ html[data-device="desktop"] #sub-luna.space-y-2\.5 > * + * {
 }
 html[data-device="desktop"] #card-gap-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
   gap: 12px;
 }
 html[data-device="desktop"] #card-gap-list.space-y-2 > * + * {
   margin-top: 0 !important;
 }
 
-/* ---------- 1.6 分頁 4：工具與設定（2x2 卡片網格） ---------- */
+/* ---------- 1.6 分頁 4：工具與設定（依解析度自動 2 / 3 / 4 欄一頁式呈現） ---------- */
 html[data-device="desktop"] body #tab-more:not(.hidden) {
   max-width: none !important;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
   align-items: start;
+}
+@media (min-width: 1600px) {
+  html[data-device="desktop"] body #tab-more:not(.hidden) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (min-width: 2400px) {
+  html[data-device="desktop"] body #tab-more:not(.hidden) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 html[data-device] body .tab-content.hidden {
   display: none !important;
@@ -727,12 +970,12 @@ html[data-device="desktop"] #sub-manager-modal .modal-sheet,
 html[data-device="desktop"] #loan-modal .modal-sheet,
 html[data-device="desktop"] #stock-modal .modal-sheet,
 html[data-device="desktop"] #accounts-modal .modal-sheet {
-  max-width: 660px !important;
+  max-width: 680px !important;
 }
 
 /* 桌面快速記帳彈窗：寬幅置中卡片 + 6 欄分類 + 3 欄表單 */
 html[data-device="desktop"] body #qe-sheet-card {
-  max-width: 640px !important;
+  max-width: 660px !important;
   height: auto !important;
   max-height: 88vh !important;
   border-radius: 22px !important;
@@ -765,14 +1008,14 @@ html[data-device="desktop"] body #qe-sheet-card .qe-action-bar {
   justify-content: flex-end;
 }
 
-/* 專案頁 / 通知中心在桌面避開 252px 左側欄 */
+/* 專案頁 / 通知中心在桌面避開左側欄 */
 html[data-device="desktop"] body #project-page,
 html[data-device="desktop"] body #notif-page {
-  left: 252px !important;
+  left: var(--desk-sidebar-w) !important;
 }
 html[data-device="desktop"] body #project-page > div,
 html[data-device="desktop"] body #notif-page > div {
-  max-width: 1040px !important;
+  max-width: min(1240px, calc(100% - 48px)) !important;
   padding-left: 28px !important;
   padding-right: 28px !important;
 }
@@ -783,7 +1026,7 @@ html[data-device="desktop"] #project-budget-list {
 
 /* Toast 在桌面置中於主內容區而非整頁 */
 html[data-device="desktop"] body #toast {
-  left: calc(50% + 126px);
+  left: calc(50% + var(--desk-sidebar-w) / 2);
   bottom: 24px;
 }
 
@@ -794,19 +1037,10 @@ html[data-device="desktop"] #card-gap-list .card-gap-banner {
 
 /* 窄螢幕手機手動強制切換「電腦版」時的安全防裁切保護 */
 @media (max-width: 767px) {
-  html[data-device="desktop"] #desktop-sidebar {
-    width: 184px !important;
+  html[data-device="desktop"] {
+    --desk-sidebar-w: 184px;
   }
   html[data-device="desktop"] body #app {
-    margin-left: 184px !important;
-    width: calc(100% - 184px) !important;
     overflow-x: auto;
-  }
-  html[data-device="desktop"] body #project-page,
-  html[data-device="desktop"] body #notif-page {
-    left: 184px !important;
-  }
-  html[data-device="desktop"] body #toast {
-    left: calc(50% + 92px);
   }
 }
