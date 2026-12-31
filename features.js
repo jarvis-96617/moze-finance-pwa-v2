@@ -4,7 +4,8 @@ import {
   getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc, collection, getDocs, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-firestore.js";
 import {
-  normalizeOverviewArrays, normalizeIsoDate, toTwd, detectAccountCurrency, refreshIcons
+  normalizeOverviewArrays, normalizeIsoDate, toTwd, detectAccountCurrency, refreshIcons,
+  computeCardStatementStatus, sparkQuota
 } from "./js/utils.js";
 
 const db = getFirestore(getApps()[0]);
@@ -58,7 +59,7 @@ async function saveFeat(patch) {
   try { await setDoc(doc(db, "users", uid, "settings", "features"), patch, { merge: true }); } catch (e) {}
 }
 
-/* ---------- 信用卡帳單週期 ---------- */
+/* ---------- 信用卡帳單週期（個人 + 自己代墊之共同帳本，嚴格以結帳日 L 後繳款抵扣本期帳單） ---------- */
 function txDelta(t, card, rates) {
   const amt = Math.abs(Number(t.amount || 0)), fee = Math.abs(Number(t.fee || 0)), disc = Math.abs(Number(t.discount || 0));
   const cur = t.currency || detectAccountCurrency(card);
@@ -79,49 +80,74 @@ function txDelta(t, card, rates) {
 }
 const effDate = (t) => parseD(t.postDate || t.date);
 
+function getCombinedMyCardTxs() {
+  const st = S();
+  const myEmail = String(st.currentUser?.email || "").trim().toLowerCase();
+  const list = [...(st.personalTx || [])];
+  const seen = new Set(list.map(t => t?.id).filter(Boolean));
+  const sharedPool = Array.isArray(st.allSharedTx) ? st.allSharedTx : (st.sharedTx || []);
+  sharedPool.forEach((t) => {
+    if (!t || (t.id && seen.has(t.id))) return;
+    const pe = String(t.payerEmail || "").trim().toLowerCase();
+    if (myEmail && pe && pe !== myEmail) return;
+    if (t.id) seen.add(t.id);
+    list.push(t);
+  });
+  return list;
+}
+
 function cardStatus(acc) {
-  const c = Number(acc.closingDay), dd = Number(acc.dueDay);
+  const c = Number(acc.closingDay || acc.card?.closingDay);
   if (!c) return null;
   const rates = S().forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
   const T = today0();
-  let L = closeOn(T.getFullYear(), T.getMonth(), c);
-  if (!(L < T)) L = closeOn(T.getFullYear(), T.getMonth() - 1, c);
-  const P = closeOn(L.getFullYear(), L.getMonth() - 1, c);
-  let due = null;
-  if (dd) { const m = L.getMonth() + (dd > c ? 0 : 1); due = closeOn(L.getFullYear(), m, dd); }
-  let unbilled = 0, billedSpend = 0, payAfter = 0;
+  const combinedTxs = getCombinedMyCardTxs();
+  const calc = computeCardStatementStatus(acc, combinedTxs, T, rates);
+  if (!calc) return null;
+
+  const L = parseD(calc.lastClose);
+  const P = parseD(calc.prevClose);
+  const due = calc.dueDate ? parseD(calc.dueDate) : null;
+
   const items = [];
-  (S().personalTx || []).forEach((t) => {
+  combinedTxs.forEach((t) => {
     const e = effDate(t); if (!e) return;
     const d = txDelta(t, acc.name, rates);
     if (!d.spend && !d.pay) return;
-    if (e > L) { unbilled += d.spend; payAfter += d.pay; items.push({ t, cycle: "unbilled", d }); }
-    else if (e > P) {
-      // 修正：結帳前提前溢繳/繳納的款項一併沖銷已出帳金額
-      billedSpend += d.spend;
-      if (d.pay) payAfter += d.pay;
-      items.push({ t, cycle: "billed", d });
+    if (e > L) {
+      items.push({ t, cycle: "unbilled", d });
+    } else if (e > P) {
+      // 結帳日 L 之前繳交的是「上一期」帳單，不計入本期 payAfter
+      if (d.spend) items.push({ t, cycle: "billed", d: { spend: d.spend, pay: 0 } });
     }
   });
-  const owe = Math.max(0, billedSpend - payAfter);
-  const key = acc.name + "|" + isoOf(L);
-  return { acc, L, P, due, unbilled, billedSpend, payAfter, owe, items, key,
-    daysLeft: due ? daysBetween(T, due) : null, actual: feat.billActual?.[key] };
+
+  const accCur = calc.currency || "TWD";
+  const toTwdVal = (v) => accCur === "TWD" ? v : toTwd(v, accCur, rates);
+  const billedSpend = toTwdVal(calc.billed);
+  const unbilled = toTwdVal(calc.unbilled);
+  const payAfter = toTwdVal(calc.paidAfter);
+  const owe = toTwdVal(calc.owe);
+  const key = acc.name + "|" + calc.lastClose;
+  return {
+    acc, L, P, due, unbilled, billedSpend, payAfter, owe, items, key,
+    daysLeft: calc.daysToDue, actual: feat.billActual?.[key]
+  };
 }
 const allCards = () => (S().globalData?.assets?.accounts || [])
-  .filter((a) => a.category === "信用卡" && a.closingDay && !a.archived && !(S().hiddenAccounts || []).includes(a.name))
+  .filter((a) => a.category === "信用卡" && (a.closingDay || a.card?.closingDay) && !a.archived && !(S().hiddenAccounts || []).includes(a.name))
   .map(cardStatus).filter(Boolean);
 
 const unsetCards = () => (S().globalData?.assets?.accounts || [])
-  .filter((a) => a.category === "信用卡" && !a.closingDay && !a.archived && !(S().hiddenAccounts || []).includes(a.name));
+  .filter((a) => a.category === "信用卡" && !(a.closingDay || a.card?.closingDay) && !a.archived && !(S().hiddenAccounts || []).includes(a.name));
 
 function openCardSettings(name) {
   const acc = (S().globalData?.assets?.accounts || []).find((a) => a.name === name); if (!acc) return;
   openSheet(`${sheetHead("設定結帳日／繳款日")}
     <div class="font-bold">${esc(name)}</div>
     <p class="text-xs text-slate-400">結帳日＝每月帳單截止的日子；繳款日＝每月最後要繳錢的日子。例如結帳日 5 號、繳款日 20 號。</p>
-    <label class="block"><span class="text-slate-400">結帳日（每月幾號，1–31）</span><input id="cs-close" type="number" inputmode="numeric" min="1" max="31" class="w-full p-2 mt-1" value="${acc.closingDay || ""}"></label>
-    <label class="block"><span class="text-slate-400">繳款日（每月幾號，1–31）</span><input id="cs-due" type="number" inputmode="numeric" min="1" max="31" class="w-full p-2 mt-1" value="${acc.dueDay || ""}"></label>
+    <label class="block"><span class="text-slate-400">結帳日（每月幾號，1–31）</span><input id="cs-close" type="number" inputmode="numeric" min="1" max="31" class="w-full p-2 mt-1" value="${acc.closingDay || acc.card?.closingDay || ""}"></label>
+    <label class="block"><span class="text-slate-400">繳款日（每月幾號，1–31）</span><input id="cs-due" type="number" inputmode="numeric" min="1" max="31" class="w-full p-2 mt-1" value="${acc.dueDay || acc.card?.dueDay || ""}"></label>
     <button type="button" id="cs-ok" class="w-full py-2.5 rounded-xl btn-primary font-bold">儲存</button>`, (m) => {
     bindClose(m);
     m.querySelector("#cs-ok").addEventListener("click", async (ev) => {
@@ -131,6 +157,7 @@ function openCardSettings(name) {
       if (m.querySelector("#cs-due").value !== "" && !ok(d)) return window.showToast("繳款日請填 1–31", true);
       ev.target.disabled = true;
       acc.closingDay = c; acc.dueDay = ok(d) ? d : null;
+      if (acc.card && typeof acc.card === "object") { acc.card.closingDay = c; acc.card.dueDay = ok(d) ? d : null; }
       try {
         await window.__FINANCE_APP__.saveOverview();
         window.__FINANCE_APP__.rerender();
@@ -146,7 +173,15 @@ async function ensureCardMonths() {
   for (let k = 0; k < 3; k++) { const d = new Date(T.getFullYear(), T.getMonth() - k, 1); need.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`); }
   for (const m of need) {
     if (loadedMonths.has(m)) continue; loadedMonths.add(m);
-    try { await window.__FINANCE_APP__?.ensureMonthLoaded?.(m); } catch (e) {}
+    try {
+      // 固定載入個人帳本＋全部共同帳本當月明細，避免在共同帳本頁時漏載個人卡費
+      if (window.__FINANCE_APP__?.ensureBookMonthLoaded) {
+        await window.__FINANCE_APP__.ensureBookMonthLoaded("personal", m);
+      } else {
+        await window.__FINANCE_APP__?.ensureMonthLoaded?.(m);
+      }
+      await window.__FINANCE_APP__?.ensureAllSharedBooksMonthLoaded?.(m);
+    } catch (e) {}
   }
 }
 
@@ -298,6 +333,8 @@ function openSheet(html, onMount) {
   let m = $("feat-sheet");
   if (!m) {
     m = document.createElement("div"); m.id = "feat-sheet";
+    m.setAttribute("role", "dialog");
+    m.setAttribute("aria-modal", "true");
     m.className = "hidden fixed inset-0 z-[60] bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4";
     m.addEventListener("click", (e) => { if (e.target === m) m.classList.add("hidden"); });
     document.body.appendChild(m);
@@ -581,12 +618,15 @@ function openRestore() {
         const sharedCount = bundle.sharedBooksTransactions
           ? Object.values(bundle.sharedBooksTransactions).reduce((s, arr) => s + (Array.isArray(arr) ? arr.length : 0), 0)
           : (Array.isArray(bundle.activeSharedTransactions) ? bundle.activeSharedTransactions.length : 0);
+        const isV1Shared = !bundle.sharedBooksTransactions && Array.isArray(bundle.activeSharedTransactions) && bundle.activeSharedTransactions.length > 0;
+        const activeBook = S().activeBookId;
         m.querySelector("#rs-info").innerHTML = `
           <div class="p-2.5 rounded-xl bg-slate-800/40 border space-y-0.5">
             <div>版本：<b>v${esc(bundle.schemaVersion || 1)}</b> · 備份時間：${esc(bundle.exportedAt || "未知")}</div>
             <div>個人明細：<b>${bundle.personalTransactions.length}</b> 筆 · 共同帳本明細：<b>${sharedCount}</b> 筆</div>
             <div>帳戶：<b>${(bundle.overview?.assets?.accounts || []).length}</b> 個 · 月份：<b>${(bundle.overview?.assets?.months || []).length}</b> 個</div>
             <div>訂閱：<b>${(pr.subscriptions || []).length}</b> 項 · 貸款：<b>${(pr.loans || []).length}</b> 筆 · 代付：<b>${(bundle.extras?.proxies || []).length}</b> 筆</div>
+            ${isV1Shared ? `<div class="text-amber-300 pt-1">ℹ 此為 v1 備份的舊格式共同帳本明細${activeBook && activeBook !== "personal" ? `，將自動寫回目前選中的共同帳本` : `（請先切換到目標共同帳本再還原，或僅還原個人資料）`}。</div>` : ""}
           </div>`;
         m.querySelector("#rs-ok").disabled = false;
       } catch (err) { bundle = null; m.querySelector("#rs-info").textContent = "讀取失敗：" + err.message; m.querySelector("#rs-ok").disabled = true; }
@@ -598,32 +638,42 @@ function openRestore() {
       try {
         const txs = bundle.personalTransactions; let done = 0;
         for (let i = 0; i < txs.length; i += 400) {
+          const chunk = txs.slice(i, i + 400);
           const batch = writeBatch(db);
-          txs.slice(i, i + 400).forEach((t) => {
+          chunk.forEach((t) => {
             if (!t || !t.id) return;
             const { id, _book, ...rest } = t;
             if (rest.date) rest.date = normalizeIsoDate(rest.date);
             batch.set(doc(db, "users", uid, "transactions", id), rest);
           });
           await batch.commit();
+          sparkQuota.recordWrite(chunk.length);
           done = Math.min(txs.length, i + 400);
           info.textContent = `個人明細還原中 ${done} / ${txs.length}`;
         }
 
-        // 還原已加入共同帳本的明細（僅還原目前帳號有權限存取的共同帳本）
+        // 還原已加入共同帳本的明細（支援 v2 sharedBooksTransactions 與 v1 activeSharedTransactions）
         const myBookIds = new Set((S().sharedBooks || []).map((b) => b.id));
-        const sbTxMap = bundle.sharedBooksTransactions || {};
+        const sbTxMap = { ...(bundle.sharedBooksTransactions || {}) };
+        if (!Object.keys(sbTxMap).length && Array.isArray(bundle.activeSharedTransactions) && bundle.activeSharedTransactions.length) {
+          const curBid = S().activeBookId;
+          if (curBid && curBid !== "personal" && myBookIds.has(curBid)) {
+            sbTxMap[curBid] = bundle.activeSharedTransactions;
+          }
+        }
         for (const [bid, list] of Object.entries(sbTxMap)) {
           if (!myBookIds.has(bid) || !Array.isArray(list) || !list.length) continue;
           for (let i = 0; i < list.length; i += 400) {
+            const chunk = list.slice(i, i + 400);
             const batch = writeBatch(db);
-            list.slice(i, i + 400).forEach((t) => {
+            chunk.forEach((t) => {
               if (!t || !t.id) return;
               const { id, _book, ...rest } = t;
               if (rest.date) rest.date = normalizeIsoDate(rest.date);
               batch.set(doc(db, "sharedBooks", bid, "transactions", id), rest);
             });
             await batch.commit();
+            sparkQuota.recordWrite(chunk.length);
           }
         }
 
@@ -631,22 +681,31 @@ function openRestore() {
         ["hiddenAccounts", "portfolioByMonth", "categories", "projects", "presetCombos", "subscriptions", "loans", "notifyRules"].forEach((k) => {
           if (pr[k] !== undefined) prefs[k] = pr[k];
         });
-        if (Object.keys(prefs).length) await setDoc(doc(db, "users", uid, "settings", "preferences"), prefs, { merge: true });
+        if (Object.keys(prefs).length) {
+          await setDoc(doc(db, "users", uid, "settings", "preferences"), prefs, { merge: true });
+          sparkQuota.recordWrite(1);
+        }
         if (bundle.overview && typeof bundle.overview === "object") {
           const safeOverview = normalizeOverviewArrays(JSON.parse(JSON.stringify(bundle.overview)));
           await setDoc(doc(db, "users", uid, "overview", "latest"), safeOverview, { merge: true });
+          sparkQuota.recordWrite(1);
         }
         const proxyList = bundle.extras?.proxies || [];
         for (let i = 0; i < proxyList.length; i += 400) {
+          const chunk = proxyList.slice(i, i + 400);
           const batch = writeBatch(db);
-          proxyList.slice(i, i + 400).forEach((p) => {
+          chunk.forEach((p) => {
             if (!p || !p.id) return;
             const { id, ...rest } = p;
             batch.set(doc(db, "users", uid, "proxies", id), rest);
           });
           await batch.commit();
+          sparkQuota.recordWrite(chunk.length);
         }
-        if (bundle.extras?.features) await setDoc(doc(db, "users", uid, "settings", "features"), bundle.extras.features, { merge: true });
+        if (bundle.extras?.features) {
+          await setDoc(doc(db, "users", uid, "settings", "features"), bundle.extras.features, { merge: true });
+          sparkQuota.recordWrite(1);
+        }
         proxiesLoaded = false; featLoaded = false;
         await window.__FINANCE_APP__?.reloadAll?.();
         info.textContent = "✓ 全部資料還原完成（含明細、設定、訂閱與貸款）";
@@ -657,33 +716,91 @@ function openRestore() {
 }
 window.__featExportExtras = async () => { await loadProxies(true); await loadFeat(); return { proxies, features: feat }; };
 
-/* ---------- App 鎖 ---------- */
+/* ---------- App 鎖（含暴力破解冷卻、防餘額閃現與 WebAuthn 嚴格驗證） ---------- */
 const LOCK_KEY = "appLockV1";
+const LOCK_FAIL_KEY = "appLockFailV1";
 const lockCfg = () => { try { return JSON.parse(localStorage.getItem(LOCK_KEY) || "null"); } catch (e) { return null; } };
+const getLockFailState = () => {
+  try { return JSON.parse(localStorage.getItem(LOCK_FAIL_KEY) || '{"fails":0,"until":0}'); }
+  catch (e) { return { fails: 0, until: 0 }; }
+};
+const saveLockFailState = (st) => { try { localStorage.setItem(LOCK_FAIL_KEY, JSON.stringify(st)); } catch (e) {} };
+const clearLockFailState = () => { try { localStorage.removeItem(LOCK_FAIL_KEY); } catch (e) {} };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 async function hashPin(pin, salt) {
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(salt + ":" + pin)); return b64(d);
 }
-let lockedNow = false, hiddenAt = 0;
+let lockedNow = false, hiddenAt = 0, lockTick = null;
+function setAppHiddenForLock(hide) {
+  const appEl = $("app");
+  if (appEl) appEl.style.visibility = hide ? "hidden" : "";
+}
 function showLock() {
   const cfg = lockCfg(); if (!cfg || lockedNow) return; lockedNow = true;
+  setAppHiddenForLock(true);
   let el = $("lock-screen");
-  if (!el) { el = document.createElement("div"); el.id = "lock-screen"; el.className = "fixed inset-0 z-[200] flex flex-col items-center justify-center gap-5 p-6"; el.style.background = "var(--bg)"; document.body.appendChild(el); }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "lock-screen";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.className = "fixed inset-0 z-[200] flex flex-col items-center justify-center gap-5 p-6";
+    el.style.background = "var(--bg)";
+    document.body.appendChild(el);
+  }
   let pin = "";
+  const unlock = () => {
+    lockedNow = false;
+    clearInterval(lockTick);
+    lockTick = null;
+    clearLockFailState();
+    setAppHiddenForLock(false);
+    el.remove();
+  };
   const draw = () => {
-    el.innerHTML = `<div class="text-lg font-extrabold">財務與記帳管家</div><div class="text-xs text-slate-400" id="lk-msg">請輸入 PIN</div>
+    const fs = getLockFailState();
+    const remainSec = Math.max(0, Math.ceil((fs.until - Date.now()) / 1000));
+    const isCooldown = remainSec > 0;
+    const msgTxt = isCooldown ? `連續錯誤過多，請於 ${remainSec} 秒後再試` : "請輸入 PIN";
+    el.innerHTML = `<div class="text-lg font-extrabold">財務與記帳管家</div><div class="text-xs ${isCooldown ? "text-rose-400 font-bold" : "text-slate-400"}" id="lk-msg">${msgTxt}</div>
       <div class="flex gap-2">${[0, 1, 2, 3, 4, 5].slice(0, cfg.len || 4).map((i) => `<span class="w-3 h-3 rounded-full border" style="background:${i < pin.length ? "var(--accent)" : "transparent"}"></span>`).join("")}</div>
-      <div class="grid grid-cols-3 gap-3">${[1, 2, 3, 4, 5, 6, 7, 8, 9, cfg.cred ? "bio" : "", 0, "del"].map((k) => k === "" ? "<span></span>" : `<button type="button" data-k="${k}" class="w-16 h-16 rounded-full btn-secondary text-xl font-bold">${k === "del" ? "⌫" : k === "bio" ? "🔓" : k}</button>`).join("")}</div>
+      <div class="grid grid-cols-3 gap-3">${[1, 2, 3, 4, 5, 6, 7, 8, 9, cfg.cred ? "bio" : "", 0, "del"].map((k) => k === "" ? "<span></span>" : `<button type="button" data-k="${k}" ${isCooldown && k !== "bio" ? "disabled" : ""} class="w-16 h-16 rounded-full btn-secondary text-xl font-bold disabled:opacity-40">${k === "del" ? "⌫" : k === "bio" ? "🔓" : k}</button>`).join("")}</div>
       <button type="button" id="lk-forgot-logout" class="text-xs text-slate-400 underline pt-2">忘記 PIN？登出並重設本機鎖</button>`;
+    if (isCooldown && !lockTick) {
+      lockTick = setInterval(() => {
+        if (Date.now() >= getLockFailState().until) {
+          clearInterval(lockTick);
+          lockTick = null;
+          draw();
+        } else {
+          const left = Math.max(0, Math.ceil((getLockFailState().until - Date.now()) / 1000));
+          const msgEl = $("lk-msg");
+          if (msgEl) msgEl.textContent = `連續錯誤過多，請於 ${left} 秒後再試`;
+        }
+      }, 500);
+    }
     el.querySelectorAll("[data-k]").forEach((b) => b.addEventListener("click", async () => {
       const k = b.dataset.k;
       if (k === "bio") return bioUnlock();
+      if (Date.now() < getLockFailState().until) return;
       if (k === "del") pin = pin.slice(0, -1); else if (pin.length < (cfg.len || 4)) pin += k;
       draw();
       if (pin.length === (cfg.len || 4)) {
         if ((await hashPin(pin, cfg.salt)) === cfg.hash) { unlock(); }
-        else { pin = ""; draw(); $("lk-msg").textContent = "PIN 錯誤"; $("lk-msg").style.color = "var(--red)"; }
+        else {
+          pin = "";
+          const curFs = getLockFailState();
+          const nextFails = (curFs.fails || 0) + 1;
+          const nextUntil = nextFails >= 5 ? Date.now() + 30000 : 0;
+          saveLockFailState({ fails: nextFails >= 5 ? 0 : nextFails, until: nextUntil });
+          draw();
+          const msgEl = $("lk-msg");
+          if (msgEl && !nextUntil) {
+            msgEl.textContent = `PIN 錯誤（再錯 ${5 - nextFails} 次將鎖定 30 秒）`;
+            msgEl.style.color = "var(--red)";
+          }
+        }
       }
     }));
     el.querySelector("#lk-forgot-logout")?.addEventListener("click", () => {
@@ -693,10 +810,17 @@ function showLock() {
       $("btn-logout")?.click();
     });
   };
-  const unlock = () => { lockedNow = false; el.remove(); };
   async function bioUnlock() {
     try {
-      await navigator.credentials.get({ publicKey: { challenge: crypto.getRandomValues(new Uint8Array(32)), allowCredentials: [{ type: "public-key", id: unb64(cfg.cred) }], userVerification: "required", timeout: 60000 } });
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          allowCredentials: [{ type: "public-key", id: unb64(cfg.cred) }],
+          userVerification: "required",
+          timeout: 60000
+        }
+      });
+      if (!assertion || !assertion.rawId) throw new Error("Empty assertion");
       unlock();
     } catch (e) {}
   }
@@ -867,6 +991,14 @@ window.addEventListener("finance:logout", () => {
   lastPushPlanSig = "";
   clearTimeout(renderT);
   clearTimeout(planTimer);
+  clearLockFailState();
+  setAppHiddenForLock(false);
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith("budgetAlert:")) localStorage.removeItem(k);
+    }
+  } catch (e) {}
   $("notif-page")?.classList.add("hidden");
   $("feat-sheet")?.classList.add("hidden");
 });

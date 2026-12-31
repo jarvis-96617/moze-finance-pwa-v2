@@ -1,18 +1,19 @@
 const CACHE_PREFIX = "finance-pwa-v2-";
-const CACHE_NAME = CACHE_PREFIX + "1";
+const CACHE_NAME = CACHE_PREFIX + "3";
 const CDN_CACHE = "finance-cdn-v2";
 const CORE_ASSETS = [
   "./index.html",
   "./manifest.json",
   "./js/utils.js",
-  "./js/core.js?v=2",
-  "./quick-entry.js?v=42",
-  "./stage3-addons.js?v=42",
-  "./features.js?v=6",
+  "./js/core.js?v=4",
+  "./quick-entry.js?v=44",
+  "./stage3-addons.js?v=43",
+  "./features.js?v=7",
   "./modern-theme.css?v=25",
   "./themes.css?v=3",
+  "./responsive-shell.css?v=2",
   "./themes.js?v=1",
-  "./layout.js?v=1",
+  "./layout.js?v=3",
   "./push-config.js?v=1",
   "./tailwind.css?v=1",
   "./icon-192x192.png",
@@ -113,9 +114,14 @@ self.addEventListener("fetch", (event) => {
         ]);
         return res;
       } catch (e) {
-        return (await caches.match(req, { ignoreSearch: true })) ||
-          (await cache.match(NAV_KEY)) ||
-          Response.error();
+        const matched = await caches.match(req, { ignoreSearch: true });
+        if (matched) return matched;
+        // 僅在 HTML 頁面導覽時回退 index.html，絕不對 .js/.css 資產回傳 HTML 造成模組載入失敗
+        if (isNav) {
+          const navFallback = await cache.match(NAV_KEY);
+          if (navFallback) return navFallback;
+        }
+        return Response.error();
       }
     })());
   }

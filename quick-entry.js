@@ -1,11 +1,13 @@
 import { getApps } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-app.js";
 import { getAuth } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-auth.js";
 import {
-  getFirestore, doc, setDoc, collection, addDoc, updateDoc, deleteDoc
+  getFirestore, doc, setDoc, collection, addDoc, updateDoc, deleteDoc, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-firestore.js";
 import {
   PhotoDB, toTwd, convertCurrency, isTransferOrAdvance as isTransferOrAdvanceShared,
-  getNetTxAmount, normalizeIsoDate as normalizeIsoDateShared, round2, refreshIcons
+  getNetTxAmount, normalizeIsoDate as normalizeIsoDateShared, round2, refreshIcons,
+  evaluateSafeMath, applyLockedFxToTx, txToTwdLocked, computeSingleTxAccountDeltas,
+  computeAggregatedCardGaps, findDuplicateGroupsFast, sparkQuota
 } from "./js/utils.js";
 
 const app = getApps()[0];
@@ -115,7 +117,7 @@ const KEYWORD_RULES = [
   { kw: ["餐", "食", "飲", "早", "午", "晚", "咖", "茶", "點心", "聚餐", "宵夜", "鍋", "燒肉", "麵", "飯", "超商", "超市"], color: "#c98663", glyph: "餐", subject: "coffee cup and warm meal" },
   { kw: ["交", "捷", "鐵", "車", "機", "油", "停", "uber", "計程車", "公車", "高鐵", "台鐵", "航", "船", "票"], color: "#6694ad", glyph: "行", subject: "simple transit train front" },
   { kw: ["購", "衣", "服", "飾", "網購", "日用", "商", "買", "包", "鞋", "妝"], color: "#be7a96", glyph: "購", subject: "simple tote shopping bag" },
-  { kw: ["娛", "影", "電影", "遊", "戲", "訂閱", "旅", "玩", "唱", "k", "票券", "音樂"], color: "#8e7eb3", glyph: "樂", subject: "playful star and ticket" },
+  { kw: ["娛", "影", "電影", "遊", "戲", "訂閱", "旅", "玩", "唱", "ktv", "票券", "音樂"], color: "#8e7eb3", glyph: "樂", subject: "playful star and ticket" },
   { kw: ["個", "髮", "理髮", "美容", "治裝", "交際", "禮", "保養", "spa"], color: "#5e9c96", glyph: "我", subject: "minimalist mirror and comb" },
   { kw: ["醫", "藥", "診", "牙", "保健", "健檢", "醫院", "維他命"], color: "#c96f6b", glyph: "醫", subject: "simple medical cross" },
   { kw: ["家", "居", "房", "租", "貸", "水電", "瓦斯", "網", "電信", "修", "電器", "家具"], color: "#7983b5", glyph: "居", subject: "simple cozy house" },
@@ -816,6 +818,8 @@ let currencyManual = false;
 let selectedMainCat = "";
 let selectedSubCat = "";
 let editingTxSnapshot = null;
+let qeSaving = false;
+let xferCustomToAmount = "";
 let fanOpen = false;
 let qeBooted = false;
 let activeTypeFilter = "ALL";
@@ -826,6 +830,69 @@ let lastCatAccMap = {};
 let ledgerViewMode = "day";
 let calendarExpanded = false;
 let selectedIsoDay = formatIsoDate(new Date());
+
+function buildAccCurMapFromState(state) {
+  const map = {};
+  (state?.globalData?.assets?.accounts || []).forEach(a => {
+    if (a?.name) map[a.name] = a.currency || detectCurrencyByAccount(a.name);
+  });
+  return map;
+}
+
+// 離線安全寫入：若裝置離線或 Firestore ACK 暫時阻塞，不讓 UI 卡死（IndexedDB 持久化佇列會在連網後同步）
+function offlineSafeWrite(promise, timeoutMs = 4500) {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    promise.catch(() => {});
+    return Promise.resolve({ queuedOffline: true });
+  }
+  return Promise.race([
+    promise.then(() => ({ queuedOffline: false })),
+    new Promise(resolve => setTimeout(() => resolve({ queuedOffline: true }), timeoutMs))
+  ]);
+}
+
+function shouldTxAffectMyBalances(tx, bookId, myEmail) {
+  if (!tx) return false;
+  if (!bookId || bookId === "personal") return true;
+  const pe = String(tx.payerEmail || "").trim().toLowerCase();
+  const me = String(myEmail || "").trim().toLowerCase();
+  return !pe || (me && pe === me);
+}
+
+async function cascadeTxDeltaDiff(oldTx, newTx, state, bookId) {
+  const cascadeFn = window.__FINANCE_APP__?.cascadePastMonthDelta;
+  if (!cascadeFn) return;
+  const myEmail = state?.currentUser?.email || auth.currentUser?.email || "";
+  const accCurMap = buildAccCurMapFromState(state);
+  const rates = state?.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+
+  const oldApplies = shouldTxAffectMyBalances(oldTx, bookId, myEmail);
+  const newApplies = shouldTxAffectMyBalances(newTx, bookId, myEmail);
+  const oldDeltas = oldApplies ? computeSingleTxAccountDeltas(oldTx, accCurMap, rates) : {};
+  const newDeltas = newApplies ? computeSingleTxAccountDeltas(newTx, accCurMap, rates) : {};
+
+  const oldYm = oldApplies ? normalizeIsoDateShared(oldTx?.date || "").slice(0, 7) : "";
+  const newYm = newApplies ? normalizeIsoDateShared(newTx?.date || "").slice(0, 7) : "";
+
+  if (oldYm && newYm && oldYm === newYm) {
+    const net = {};
+    const keys = new Set([...Object.keys(oldDeltas), ...Object.keys(newDeltas)]);
+    keys.forEach(k => {
+      const d = round2((newDeltas[k] || 0) - (oldDeltas[k] || 0));
+      if (Math.abs(d) >= 0.005) net[k] = d;
+    });
+    if (Object.keys(net).length) await cascadeFn(newTx.date, net);
+    return;
+  }
+  if (oldYm && Object.keys(oldDeltas).length) {
+    const neg = {};
+    Object.entries(oldDeltas).forEach(([k, v]) => { if (Math.abs(v) >= 0.005) neg[k] = round2(-v); });
+    if (Object.keys(neg).length) await cascadeFn(oldTx.date, neg);
+  }
+  if (newYm && Object.keys(newDeltas).length) {
+    await cascadeFn(newTx.date, newDeltas);
+  }
+}
 
 const DEFAULT_PRESETS = [
   { label: "早餐 55", type: "支出", amount: 55, mainCat: "飲食", subCat: "早餐", account: "現金", name: "早餐" },
@@ -884,29 +951,7 @@ function detectCurrencyByAccount(accName = "") {
   return "TWD";
 }
 
-function evaluateSafeMath(expr) {
-  const cleaned = String(expr || "").replace(/×/g, "*").replace(/÷/g, "/").replace(/\s+/g, "");
-  if (!cleaned || !/^[0-9+\-*/.]+$/.test(cleaned)) return NaN;
-  const tokens = cleaned.match(/(\d+(?:\.\d+)?|[+\-*/])/g);
-  if (!tokens) return NaN;
-
-  const stack = [];
-  let op = "+";
-  for (let i = 0; i < tokens.length; i++) {
-    const tk = tokens[i];
-    if (/^[+\-*/]$/.test(tk)) {
-      op = tk;
-    } else {
-      const num = parseFloat(tk);
-      if (isNaN(num)) return NaN;
-      if (op === "+") stack.push(num);
-      else if (op === "-") stack.push(-num);
-      else if (op === "*") stack.push((stack.pop() ?? 0) * num);
-      else if (op === "/") stack.push(num === 0 ? 0 : (stack.pop() ?? 0) / num);
-    }
-  }
-  return stack.reduce((a, b) => a + b, 0);
-}
+// evaluateSafeMath 已統一改由 js/utils.js 匯入（支援一元負號與精準運算優先權）
 
 function getSmartMealSeed() {
   const h = new Date().getHours();
@@ -1016,9 +1061,11 @@ function computeLiveAccountBalances(state, mIdx, monthStr) {
 
   const myEmail = (state.currentUser?.email || "").toLowerCase();
   const monthPersonal = (state.personalTx || []).filter(t => parseYmKeyFromDateStr(t.date) === targetYm);
-  const monthSharedMyPaid = (state.sharedTx || []).filter(t =>
+  // 帳務準則 #2：無論停在個人或共同帳本，個人帳戶即時餘額一律扣除「全部共同帳本中本人付款的支出」
+  const allSharedPool = Array.isArray(state.allSharedTx) ? state.allSharedTx : (state.sharedTx || []);
+  const monthSharedMyPaid = allSharedPool.filter(t =>
     parseYmKeyFromDateStr(t.date) === targetYm &&
-    (t.payerEmail || "").toLowerCase() === myEmail
+    myEmail && (t.payerEmail || "").toLowerCase() === myEmail
   );
 
   const curOf = (accName) => {
@@ -1027,13 +1074,23 @@ function computeLiveAccountBalances(state, mIdx, monthStr) {
   };
 
   const applyDelta = (tx) => {
-    if (!tx || tx.type === "餘額調整" || tx.type === "初始金額") return;
+    if (!tx || tx.type === "初始金額") return;
     const amt = Math.abs(Number(tx.amount || 0));
     const fee = Math.abs(Number(tx.fee || 0));
     const disc = Math.abs(Number(tx.discount || 0));
     const txCur = tx.currency || curOf(tx.account);
     const netOut = Math.max(0, amt - disc) + fee;
     const netIn = Math.max(0, amt + disc - fee);
+
+    if (tx.type === "餘額調整") {
+      if (tx.account && baseMap[tx.account] !== undefined && Number.isFinite(Number(tx.signedAmount))) {
+        const accCur = curOf(tx.account);
+        const signed = Number(tx.signedAmount);
+        const delta = txCur === accCur ? signed : convertCurrency(signed, txCur, accCur, rates);
+        baseMap[tx.account] = round2(baseMap[tx.account] + delta);
+      }
+      return;
+    }
 
     if (tx.type === "轉帳") {
       if (tx.account && baseMap[tx.account] !== undefined) {
@@ -1043,14 +1100,16 @@ function computeLiveAccountBalances(state, mIdx, monthStr) {
       }
       if (tx.toAccount && baseMap[tx.toAccount] !== undefined) {
         const toCur = curOf(tx.toAccount);
+        const toFee = Math.abs(Number(tx.toFee || 0));
         let inInToCur;
         if (Number(tx.toAmount) > 0) {
           const specifiedToCur = tx.toCurrency || toCur;
+          const netTo = Math.max(0, Number(tx.toAmount) - toFee);
           inInToCur = specifiedToCur === toCur
-            ? Number(tx.toAmount)
-            : convertCurrency(Number(tx.toAmount), specifiedToCur, toCur, rates);
+            ? netTo
+            : convertCurrency(netTo, specifiedToCur, toCur, rates);
         } else {
-          inInToCur = txCur === toCur ? Math.max(0, amt - disc) : convertCurrency(Math.max(0, amt - disc), txCur, toCur, rates);
+          inInToCur = txCur === toCur ? Math.max(0, amt - disc - toFee) : convertCurrency(Math.max(0, amt - disc - toFee), txCur, toCur, rates);
         }
         baseMap[tx.toAccount] = round2(baseMap[tx.toAccount] + inInToCur);
       }
@@ -1213,39 +1272,66 @@ function openAccountLedgerSheet(accItem, mIdx, monthStr) {
   sheet.setAttribute("aria-modal", "true");
   sheet.className = "fixed inset-0 z-[65] bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4";
 
+  let displayLimit = 100;
+
   const renderContent = () => {
     const st = window.__FINANCE_APP__?.getState?.() || state;
     const targetYm = parseYmKeyFromLabel(monthStr);
     const myEmail = (st.currentUser?.email || "").toLowerCase();
+    const rates = st.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+    const accCur = accItem.fx?.cur || detectCurrencyByAccount(accItem.name) || "TWD";
 
     const pList = (st.personalTx || []).map(t => ({ ...t, _book: "personal" }));
-    const sList = (st.sharedTx || []).filter(t => (t.payerEmail || "").toLowerCase() === myEmail).map(t => ({ ...t, _book: st.activeBookId }));
+    const allShared = Array.isArray(st.allSharedTx) ? st.allSharedTx : (st.sharedTx || []);
+    const sList = allShared
+      .filter(t => myEmail && (t.payerEmail || "").toLowerCase() === myEmail)
+      .map(t => ({ ...t, _book: t._book || st.activeBookId }));
     const combined = [...pList, ...sList]
       .filter(t => t.account === accItem.name || t.toAccount === accItem.name)
       .filter(t => scope === "all" || !targetYm || parseYmKeyFromDateStr(t.date) === targetYm)
       .sort((a, b) => txToTimestamp(b) - txToTimestamp(a));
 
+    const toAccCur = (val, cur) => {
+      const c = (cur || accCur).toUpperCase();
+      return c === accCur ? val : round2(convertCurrency(val, c, accCur, rates));
+    };
+
     let inSum = 0, outSum = 0;
     combined.forEach(t => {
-      if (t.type === "餘額調整") return;
+      if (t.type === "初始金額") return;
+      if (t.type === "餘額調整") {
+        if (Number.isFinite(Number(t.signedAmount))) {
+          const v = toAccCur(Number(t.signedAmount), t.currency);
+          if (v >= 0) inSum = round2(inSum + v);
+          else outSum = round2(outSum + Math.abs(v));
+        }
+        return;
+      }
       const amt = Math.abs(Number(t.amount || 0));
       const fee = Math.abs(Number(t.fee || 0));
       const disc = Math.abs(Number(t.discount || 0));
-      const netOut = Math.max(0, amt - disc) + fee;
-      const netIn = Math.max(0, amt - disc);
+      const netOut = toAccCur(Math.max(0, amt - disc) + fee, t.currency);
+      const netIn = toAccCur(Math.max(0, amt + disc - fee), t.currency);
 
       if (t.type === "轉帳") {
-        if (t.account === accItem.name) outSum += netOut;
-        if (t.toAccount === accItem.name) inSum += netIn;
+        if (t.account === accItem.name) outSum = round2(outSum + netOut);
+        if (t.toAccount === accItem.name) {
+          const toFee = Math.abs(Number(t.toFee || 0));
+          const inAmtRaw = Number(t.toAmount) > 0 ? Math.max(0, Number(t.toAmount) - toFee) : Math.max(0, amt - disc - toFee);
+          const inCur = Number(t.toAmount) > 0 ? (t.toCurrency || accCur) : (t.currency || accCur);
+          inSum = round2(inSum + toAccCur(inAmtRaw, inCur));
+        }
       } else if (t.type === "轉出" || t.type === "支出" || t.type === "應付款項") {
-        if (t.account === accItem.name) outSum += netOut;
+        if (t.account === accItem.name) outSum = round2(outSum + netOut);
       } else if (t.type === "轉入" || t.type === "收入" || t.type === "退款" || t.type === "應收款項") {
-        if (t.account === accItem.name) inSum += netIn;
+        if (t.account === accItem.name) inSum = round2(inSum + netIn);
       }
     });
 
     const snapVal = Number(accItem.values?.[mIdx] || 0);
     const curVal = Number(accItem.val || 0);
+    const visibleRows = combined.slice(0, displayLimit);
+    const hasMore = combined.length > displayLimit;
 
     sheet.innerHTML = `
       <div class="modal-sheet w-full max-w-lg px-5 max-h-[90vh] text-xs">
@@ -1302,13 +1388,16 @@ function openAccountLedgerSheet(accItem, mIdx, monthStr) {
           </div>
 
           <div id="acctx-rows" class="space-y-1.5">
-            ${combined.length ? combined.map((t, idx) => {
+            ${visibleRows.length ? visibleRows.map((t, idx) => {
               const isIncomingTransfer = (t.type === "轉帳" && t.toAccount === accItem.name);
               const isIncoming = isIncomingTransfer || ["收入", "退款", "應收款項", "轉入"].includes(t.type);
               const amt = Math.abs(Number(t.amount || 0));
               const fee = Math.abs(Number(t.fee || 0));
               const disc = Math.abs(Number(t.discount || 0));
-              const displayAmt = isIncoming ? Math.max(0, amt - disc) : (Math.max(0, amt - disc) + fee);
+              const displayAmt = isIncomingTransfer
+                ? (Number(t.toAmount) > 0 ? Math.max(0, Number(t.toAmount) - Math.abs(Number(t.toFee || 0))) : Math.max(0, amt - disc))
+                : (isIncoming ? Math.max(0, amt + disc - fee) : (Math.max(0, amt - disc) + fee));
+              const displayCur = isIncomingTransfer && Number(t.toAmount) > 0 ? (t.toCurrency || accCur) : (t.currency || accCur);
               const sign = isIncoming ? "+" : "-";
               const colorCls = isIncoming ? "text-emerald-400" : "text-rose-400";
               const xferDir = t.type === "轉帳"
@@ -1320,16 +1409,21 @@ function openAccountLedgerSheet(accItem, mIdx, monthStr) {
                     <div class="font-bold text-sm truncate">${esc(t.name || t.subCat || t.mainCat || t.type)}</div>
                     <div class="text-[11px] text-slate-400 truncate mt-0.5">${esc(normalizeIsoDate(t.date))} ${esc(t.time || "")} · ${esc(xferDir)}${fee > 0 && !isIncoming ? `（含手續費 ${fee}）` : ""}${t.note ? " · " + esc(t.note) : ""}</div>
                   </div>
-                  <div class="font-extrabold text-sm whitespace-nowrap shrink-0 ${colorCls}">${sign}${esc(t.currency || accItem.fx.cur)} ${Math.round(displayAmt).toLocaleString()}</div>
+                  <div class="font-extrabold text-sm whitespace-nowrap shrink-0 ${colorCls}">${sign}${esc(displayCur)} ${Math.round(displayAmt).toLocaleString()}</div>
                 </button>
               `;
             }).join("") : `<div class="text-center text-slate-400 py-8">此區間尚無與「${esc(accItem.name)}」相關的帳務紀錄</div>`}
+            ${hasMore ? `<button type="button" id="acctx-load-more" class="w-full py-2.5 rounded-xl btn-secondary font-bold text-cyan-400">載入更多明細（剩餘 ${combined.length - displayLimit} 筆）</button>` : ""}
           </div>
         </div>
       </div>
     `;
 
     sheet.querySelector("#acctx-close-btn").onclick = () => sheet.remove();
+    sheet.querySelector("#acctx-load-more")?.addEventListener("click", () => {
+      displayLimit += 100;
+      renderContent();
+    });
     sheet.querySelector("#acctx-excl-chk")?.addEventListener("change", async (ev) => {
       const checked = !!ev.target.checked;
       accItem.excludeFromTotal = checked;
@@ -1363,6 +1457,7 @@ function openAccountLedgerSheet(accItem, mIdx, monthStr) {
     sheet.querySelectorAll(".acctx-scope-btn").forEach(b => {
       b.onclick = async () => {
         scope = b.dataset.scope;
+        displayLimit = 100;
         if (scope === "all") {
           window.showToast("正在載入全部歷史明細...");
           await window.__FINANCE_APP__?.ensureAllTxLoaded?.(false);
@@ -1372,7 +1467,7 @@ function openAccountLedgerSheet(accItem, mIdx, monthStr) {
     });
     sheet.querySelectorAll(".acctx-item-btn").forEach(b => {
       b.onclick = () => {
-        const tx = combined[parseInt(b.dataset.txIdx, 10)];
+        const tx = visibleRows[parseInt(b.dataset.txIdx, 10)];
         if (tx) {
           sheet.remove();
           openQuickSheet(tx, null);
@@ -1414,19 +1509,7 @@ function excludeFromCardGap(cardName) {
 
 function openMonthSummaryDetailSheet(monthStr, monthAll, expSum, incSum, excludedCnt, excludedOutSum, excludedInSum) {
   document.getElementById("month-summary-detail-sheet")?.remove();
-  const isTransferOrAdvance = (tx) => {
-    if (!tx) return false;
-    const tp = String(tx.type || "").trim();
-    if (["轉帳", "轉出", "轉入", "餘額調整", "代付"].includes(tp)) return true;
-    const mc = String(tx.mainCat || "").trim();
-    const sc = String(tx.subCat || "").trim();
-    const nm = String(tx.name || "").trim();
-    const tg = String(tx.tags || "").toLowerCase();
-    if (["代付", "轉帳", "轉帳/調整", "餘額調整"].includes(mc)) return true;
-    if (["代付", "轉帳", "轉帳/調整", "餘額調整"].includes(sc)) return true;
-    if (["轉帳/調整", "餘額調整"].includes(nm)) return true;
-    return tg.includes("代付");
-  };
+  const isTransferOrAdvance = isTransferOrAdvanceShared;
 
   let activeMode = "expense"; // "expense" | "income" | "excluded"
   let logicExpanded = false;
@@ -1561,28 +1644,23 @@ function isDuplicateTxPair(a, b, mode = "standard") {
 }
 
 function findDuplicateGroups(txList, mode = "standard") {
-  const sorted = (txList || []).slice().sort((a, b) => txToTimestamp(a) - txToTimestamp(b));
-  const visited = new Set();
+  const rawBuckets = findDuplicateGroupsFast(txList || []);
   const groups = [];
-
-  for (let i = 0; i < sorted.length; i++) {
-    const base = sorted[i];
-    if (!base || visited.has(base.id)) continue;
-    const cluster = [base];
-    for (let j = i + 1; j < sorted.length; j++) {
-      const cand = sorted[j];
-      if (!cand || visited.has(cand.id)) continue;
-      if (isDuplicateTxPair(base, cand, mode)) {
-        cluster.push(cand);
+  for (const bucket of rawBuckets) {
+    const visited = new Set();
+    for (let i = 0; i < bucket.length; i++) {
+      const base = bucket[i];
+      if (!base || visited.has(base.id)) continue;
+      const cluster = [base];
+      for (let j = i + 1; j < bucket.length; j++) {
+        const cand = bucket[j];
+        if (!cand || visited.has(cand.id)) continue;
+        if (isDuplicateTxPair(base, cand, mode)) cluster.push(cand);
       }
-    }
-    if (cluster.length > 1) {
-      cluster.forEach(x => visited.add(x.id));
-      // Keep the first (earliest) copy, mark rest as duplicates to remove
-      groups.push({
-        keep: cluster[0],
-        remove: cluster.slice(1)
-      });
+      if (cluster.length > 1) {
+        cluster.forEach(x => visited.add(x.id));
+        groups.push({ keep: cluster[0], remove: cluster.slice(1) });
+      }
     }
   }
   return groups;
@@ -1686,23 +1764,34 @@ function openDeduplicateTxModal(defaultMonthList, allBookList, monthStr) {
         const uid = auth.currentUser.uid;
         const bookId = st?.activeBookId || "personal";
         const isSh = bookId !== "personal";
-        let deletedCnt = 0;
-
+        const toDelete = [];
         for (const g of groups) {
           for (const dup of g.remove) {
-            if (!dup || !dup.id) continue;
-            if (isSh) await deleteDoc(doc(db, "sharedBooks", bookId, "transactions", dup.id));
-            else await deleteDoc(doc(db, "users", uid, "transactions", dup.id));
-            window.__FINANCE_APP__?.removeLocalTx?.(dup.id, bookId);
-            if (dup.hasPhoto) {
-              PhotoDB.del(dup.id).catch(() => {});
-              revokePhotoUrlById(dup.id);
-            }
-            deletedCnt++;
+            if (dup && dup.id) toDelete.push(dup);
           }
         }
+        for (let i = 0; i < toDelete.length; i += 400) {
+          const chunk = toDelete.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach(dup => {
+            const ref = isSh
+              ? doc(db, "sharedBooks", bookId, "transactions", dup.id)
+              : doc(db, "users", uid, "transactions", dup.id);
+            batch.delete(ref);
+          });
+          await batch.commit();
+          sparkQuota.recordDelete(chunk.length);
+        }
+        toDelete.forEach(dup => {
+          if (dup.hasPhoto) {
+            PhotoDB.del(dup.id).catch(() => {});
+            revokePhotoUrlById(dup.id);
+          }
+          window.__FINANCE_APP__?.removeLocalTx?.(dup.id, bookId);
+        });
         wrap.remove();
-        window.showToast(`已清理 ${deletedCnt} 筆重複明細`);
+        window.__FINANCE_APP__?.refreshView?.();
+        window.showToast(`已批次清理 ${toDelete.length} 筆重複明細`);
       } catch (err) {
         execBtn.disabled = false;
         execBtn.textContent = `確認刪除 ${totalRemove} 筆重複紀錄`;
@@ -1735,7 +1824,7 @@ function patchLedgerAndBalances() {
   alignSelectedDayToMonth(ymObj, monthAll);
 
   const rates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
-  const txToTwd = (tx) => toTwd(getNetTxAmount(tx), tx.currency || detectCurrencyByAccount(tx.account), rates);
+  const txToTwd = (tx) => txToTwdLocked(tx, rates);
 
   let expSum = 0, incSum = 0;
   let excludedOutSum = 0, excludedInSum = 0, excludedCnt = 0;
@@ -1846,6 +1935,10 @@ function patchLedgerAndBalances() {
                 <div class="text-xs text-slate-400 truncate leading-tight mt-0.5">${esc(tx.mainCat || "")}${tx.subCat ? " · " + esc(tx.subCat) : ""} · ${esc(tx.account || "")}${tx.toAccount ? " → " + esc(tx.toAccount) : ""}${tx.project ? " · #" + esc(tx.project) : ""}${tx.invoiceNo ? ` · <button type="button" class="tx-inv-pill inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-400 font-bold" data-txid="${esc(tx.id)}">🧾${esc(tx.invoiceNo)}</button>` : ""}${tx.note ? " · " + esc(tx.note) : ""}</div>
               </div>
               <div class="text-sm font-extrabold whitespace-nowrap shrink-0 ${colorCls}">${sign}${esc(tx.currency || "TWD")} ${Math.abs(Number(tx.amount || 0)).toLocaleString()}</div>
+              <div class="tx-desk-actions">
+                <button type="button" class="tx-desk-btn tx-desk-edit" title="編輯紀錄" aria-label="編輯紀錄">✎</button>
+                <button type="button" class="tx-desk-btn is-del tx-desk-del" title="刪除紀錄" aria-label="刪除紀錄">✕</button>
+              </div>
             </div>`;
 
           const avEl = wrap.querySelector(".tx-cat-avatar");
@@ -1854,7 +1947,43 @@ function patchLedgerAndBalances() {
           }
           const content = wrap.querySelector(".swipe-row-content");
           if (tx.hasPhoto) hydratePhotoBadge(wrap, tx);
-          let startX = 0, startY = 0, curDx = 0, lockedAxis = null;
+          const deleteTxWithUndo = async () => {
+            const uid = auth.currentUser?.uid;
+            if (!uid) return window.showToast("目前為離線快取檢視，請連網登入後再刪除", true);
+            const backupCopy = { ...tx };
+            delete backupCopy.id;
+            delete backupCopy._book;
+            const bookId = state.activeBookId;
+            let savedPhotoBlob = null;
+            if (tx.hasPhoto) {
+              try { savedPhotoBlob = await PhotoDB.get(tx.id); } catch (e) {}
+            }
+            const delRef = isShared
+              ? doc(db, "sharedBooks", bookId, "transactions", tx.id)
+              : doc(db, "users", uid, "transactions", tx.id);
+            sparkQuota.recordDelete(1);
+            await offlineSafeWrite(deleteDoc(delRef));
+            window.__FINANCE_APP__?.removeLocalTx?.(tx.id, bookId);
+            await cascadeTxDeltaDiff(tx, null, state, bookId);
+            if (tx.hasPhoto) { PhotoDB.del(tx.id).catch(() => {}); revokePhotoUrlById(tx.id); }
+
+            window.showToast("已刪除紀錄", false, async () => {
+              const targetCol = isShared
+                ? collection(db, "sharedBooks", bookId, "transactions")
+                : collection(db, "users", uid, "transactions");
+              const restoredRef = doc(targetCol);
+              if (savedPhotoBlob) {
+                try { await PhotoDB.put(restoredRef.id, savedPhotoBlob); } catch (e) {}
+              }
+              sparkQuota.recordWrite(1);
+              await offlineSafeWrite(setDoc(restoredRef, backupCopy));
+              const restoredTx = { id: restoredRef.id, ...backupCopy };
+              window.__FINANCE_APP__?.upsertLocalTx?.(restoredTx, bookId);
+              await cascadeTxDeltaDiff(null, restoredTx, state, bookId);
+              window.showToast("已復原紀錄");
+            });
+          };
+          let startX = 0, startY = 0, curDx = 0, lockedAxis = null, didSwipe = false;
           const resetSwipe = () => {
             content.style.transform = "";
             wrap.classList.remove("swiping");
@@ -1866,6 +1995,7 @@ function patchLedgerAndBalances() {
             startY = e.touches[0].clientY;
             curDx = 0;
             lockedAxis = null;
+            didSwipe = false;
           }, { passive: true });
           content.addEventListener("touchmove", (e) => {
             const dx = e.touches[0].clientX - startX;
@@ -1875,6 +2005,7 @@ function patchLedgerAndBalances() {
             }
             if (lockedAxis === "x") {
               curDx = dx;
+              if (Math.abs(dx) > 12) didSwipe = true;
               wrap.classList.add("swiping");
               content.style.transform = `translateX(${Math.max(-80, Math.min(80, curDx))}px)`;
             }
@@ -1885,41 +2016,27 @@ function patchLedgerAndBalances() {
             const axisFinal = lockedAxis;
             resetSwipe();
             if (axisFinal === "x" && dxFinal < -55) {
-              const uid = auth.currentUser?.uid;
-              if (!uid) return window.showToast("目前為離線快取檢視，請連網登入後再刪除", true);
-              const backupCopy = { ...tx };
-              delete backupCopy.id;
-              delete backupCopy._book;
-              const bookId = state.activeBookId;
-              // 先備份本機照片 Blob，若 10 秒內點「復原」可完整寫回新 docId
-              let savedPhotoBlob = null;
-              if (tx.hasPhoto) {
-                try { savedPhotoBlob = await PhotoDB.get(tx.id); } catch (e) {}
-              }
-              if (isShared) await deleteDoc(doc(db, "sharedBooks", bookId, "transactions", tx.id));
-              else await deleteDoc(doc(db, "users", uid, "transactions", tx.id));
-              window.__FINANCE_APP__?.removeLocalTx?.(tx.id, bookId);
-              if (tx.hasPhoto) { PhotoDB.del(tx.id).catch(() => {}); revokePhotoUrlById(tx.id); }
-
-              window.showToast("已刪除紀錄", false, async () => {
-                const restoredRef = isShared
-                  ? await addDoc(collection(db, "sharedBooks", bookId, "transactions"), backupCopy)
-                  : await addDoc(collection(db, "users", uid, "transactions"), backupCopy);
-                if (savedPhotoBlob) {
-                  try { await PhotoDB.put(restoredRef.id, savedPhotoBlob); } catch (e) {}
-                }
-                window.__FINANCE_APP__?.upsertLocalTx?.({ id: restoredRef.id, ...backupCopy }, bookId);
-                window.showToast("已復原紀錄");
-              });
+              await deleteTxWithUndo();
             } else if (axisFinal === "x" && dxFinal > 55) {
               openQuickSheet(tx, null);
             }
+          });
+          content.querySelector(".tx-desk-edit")?.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            openQuickSheet(tx, null);
+          });
+          content.querySelector(".tx-desk-del")?.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            await deleteTxWithUndo();
           });
           content.querySelector(".tx-inv-pill")?.addEventListener("click", (ev) => {
             ev.stopPropagation();
             openSimulatedInvoicePopup(tx.invoiceNo, tx);
           });
-          content.addEventListener("click", () => openQuickSheet(tx, null));
+          content.addEventListener("click", () => {
+            if (didSwipe) { didSwipe = false; return; }
+            openQuickSheet(tx, null);
+          });
           grpWrap.appendChild(wrap);
         });
 
@@ -1965,15 +2082,21 @@ function patchLedgerAndBalances() {
 
     const s = state.globalData?.salary || {};
     const port = state.portfolioByMonth?.[monthStr] || [];
+    const activeSecAccNames = new Set(
+      (state.globalData?.assets?.accounts || [])
+        .filter(a => !isSkippedAccount(state, a) && !a.archived && !isAccExcludedFromTotal(a))
+        .map(a => a.name)
+    );
     let portMktTwd = 0;
     let secCost = 0;
     port.forEach(x => {
+      if (x.account && activeSecAccNames.size && !activeSecAccNames.has(x.account)) return;
       const isUsd = x.currency === "USD" || (!String(x.ticker || "").endsWith(".TW") && !String(x.ticker || "").endsWith(".TWO") && /^[A-Z]/.test(String(x.ticker || "")));
       const rate = isUsd ? (fxRates.USD || 32.2) : 1;
       portMktTwd += (Number(x.price) || 0) * (Number(x.shares) || 0) * rate;
       secCost += (Number(x.cost) || 0) * rate;
     });
-    if (port.length > 0 && portMktTwd > 0 && secMkt === 0) {
+    if (port.length > 0 && portMktTwd > 0 && secMkt === 0 && activeSecAccNames.size > 0) {
       secMkt = portMktTwd;
     }
     if (!secCost) secCost = Number(s.investCost?.[mIdx] || 0);
@@ -1992,6 +2115,11 @@ function patchLedgerAndBalances() {
       secPlEl.textContent = `${pl >= 0 ? "+" : ""}$${pl.toLocaleString()}`;
       secPlEl.className = `font-bold mt-0.5 ${pl >= 0 ? "text-emerald-400" : "text-rose-400"}`;
     }
+
+    const calcHoldingCostInAccCur = (hList, targetCur) => hList.reduce((sum, p) => {
+      const stkCur = p.currency || (!String(p.ticker || "").endsWith(".TW") && !String(p.ticker || "").endsWith(".TWO") && /^[A-Z]/.test(String(p.ticker || "")) ? "USD" : "TWD");
+      return sum + convertCurrency(Number(p.cost) || 0, stkCur, targetCur || "TWD", fxRates);
+    }, 0);
 
     for (const [cName, items] of Object.entries(cats)) {
       const card = document.createElement("div");
@@ -2018,7 +2146,7 @@ function patchLedgerAndBalances() {
                 if (!isSec) return "";
                 const hList = (state.portfolioByMonth?.[monthStr] || []).filter(p => p.account === it.name);
                 if (!hList.length) return `<div class="text-[10px] text-amber-400 mt-0.5">尚未連動持股（點上方「持股管理」維護）</div>`;
-                const hCost = hList.reduce((s, p) => s + (Number(p.cost) || 0), 0);
+                const hCost = calcHoldingCostInAccCur(hList, it.fx.cur);
                 return `<div class="text-[10px] text-slate-400 mt-0.5">持股 ${hList.length} 檔 · 成本 ${it.fx.sym}${Math.round(hCost).toLocaleString()}</div>`;
               })()}
             </div>
@@ -2029,7 +2157,7 @@ function patchLedgerAndBalances() {
                   const { isSec } = accountKind(it);
                   const hList = isSec ? (state.portfolioByMonth?.[monthStr] || []).filter(p => p.account === it.name) : [];
                   if (!hList.length) return "";
-                  const hCost = hList.reduce((s, p) => s + (Number(p.cost) || 0), 0);
+                  const hCost = calcHoldingCostInAccCur(hList, it.fx.cur);
                   const pl = Math.round(it.val - hCost);
                   return `<div class="text-[10px] font-bold ${pl >= 0 ? "text-emerald-400" : "text-rose-400"}">${pl >= 0 ? "+" : ""}${it.fx.sym}${pl.toLocaleString()}</div>`;
                 })()}
@@ -2155,21 +2283,47 @@ function patchLedgerAndBalances() {
     } else if (!banks.length) {
       gapEl.innerHTML = restoreBarHtml + `<div class="text-xs text-slate-400 py-4 text-center">請先新增至少一個「銀行」或「現金」帳戶作為扣款帳戶。</div>`;
     } else {
-      gapEl.innerHTML = restoreBarHtml + cards.map(c => {
-        const chosenBank = savedMap[c.name] || (banks.find(b => b.name === defaultPairs[c.name])?.name) || banks[0].name;
-        const chosenBankObj = banks.find(b => b.name === chosenBank);
-        const bBalRaw = Number(liveMap[chosenBank] || 0);
+      // Bug D4 修復：優先使用卡片已設定的 c.card.payAccount，並依「共用扣款銀行」彙整多卡合計應繳，絕不隱藏合併透支缺口！
+      const cardBankAssignments = cards.map(c => {
+        const chosenBank = savedMap[c.name] || c?.card?.payAccount || (banks.find(b => b.name === defaultPairs[c.name])?.name) || banks[0].name;
         const cBalRaw = Number(liveMap[c.name] || 0);
-        const bBal = toTwd(bBalRaw, chosenBankObj?.currency || detectCurrencyByAccount(chosenBank), rates);
-        // 僅將負餘額視為應繳卡費，正數溢繳／退款不誤算為欠款
         const cDue = cBalRaw < 0 ? toTwd(Math.abs(cBalRaw), c.currency || detectCurrencyByAccount(c.name), rates) : 0;
+        return { card: c, chosenBank, cDue };
+      });
+      const bankAgg = new Map();
+      cardBankAssignments.forEach(({ card, chosenBank, cDue }) => {
+        if (!bankAgg.has(chosenBank)) {
+          const bankObj = banks.find(b => b.name === chosenBank);
+          const bBal = toTwd(Number(liveMap[chosenBank] || 0), bankObj?.currency || detectCurrencyByAccount(chosenBank), rates);
+          bankAgg.set(chosenBank, { bank: chosenBank, bBal, totalDue: 0, cardNames: [] });
+        }
+        const g = bankAgg.get(chosenBank);
+        g.totalDue += cDue;
+        g.cardNames.push(card.name);
+      });
+      const aggWarnHtml = Array.from(bankAgg.values())
+        .filter(g => g.cardNames.length >= 2 && g.totalDue > g.bBal)
+        .map(g => {
+          const gap = Math.round(g.totalDue - g.bBal);
+          return `
+            <div class="p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/15 text-xs space-y-1">
+              <div class="font-extrabold text-rose-400">⚠ 多卡共用扣款警示：${esc(g.bank)} 合計不足 NT$ ${gap.toLocaleString()}</div>
+              <div class="text-[11px] text-slate-300">共用卡片（${g.cardNames.map(esc).join("、")}）合計應繳 NT$ ${Math.round(g.totalDue).toLocaleString()}，高於帳戶餘額 NT$ ${Math.round(g.bBal).toLocaleString()}。</div>
+            </div>`;
+        }).join("");
+
+      gapEl.innerHTML = restoreBarHtml + aggWarnHtml + cardBankAssignments.map(({ card: c, chosenBank, cDue }) => {
+        const g = bankAgg.get(chosenBank);
+        const bBal = g ? g.bBal : 0;
         const need = Math.max(0, cDue - bBal);
+        const aggNeed = g ? Math.max(0, g.totalDue - bBal) : need;
+        const isWarn = need > 0 || aggNeed > 0;
         return `
-          <div class="p-2.5 rounded-xl border ${need > 0 ? "bg-rose-500/10 border-rose-500/30" : "bg-slate-800/40"} text-xs space-y-1.5">
+          <div class="p-2.5 rounded-xl border ${isWarn ? "bg-rose-500/10 border-rose-500/30" : "bg-slate-800/40"} text-xs space-y-1.5">
             <div class="flex justify-between items-center gap-2 font-bold text-sm">
               <span class="truncate">${esc(c.name)}</span>
               <div class="flex items-center gap-2 shrink-0">
-                <span class="${need > 0 ? "text-rose-400" : "text-emerald-400"}">${need > 0 ? "需補 NT$ " + Math.round(need).toLocaleString() : "餘額充足"}</span>
+                <span class="${isWarn ? "text-rose-400" : "text-emerald-400"}">${need > 0 ? "需補 NT$ " + Math.round(need).toLocaleString() : (aggNeed > 0 ? "共扣總缺 NT$ " + Math.round(aggNeed).toLocaleString() : "餘額充足")}</span>
                 <button type="button" data-hide-card="${esc(c.name)}" class="hide-card-gap px-2 py-0.5 rounded-lg btn-secondary text-slate-300 text-xs font-bold" title="僅從補水試算移除，不刪除原帳戶">移除</button>
               </div>
             </div>
@@ -2692,9 +2846,12 @@ function openFanMenu() {
     fanLayer.style.left = ""; fanLayer.style.bottom = "";
   }
 
+  const maxFanX = Math.max(96, (window.innerWidth / 2) - 46);
   items.forEach((it, i) => {
     const mp = fanMainPos(i, items.length);
-    const deg = mp.deg, fx = mp.fx, fy = mp.fy;
+    const deg = mp.deg;
+    const fx = Math.max(-maxFanX, Math.min(maxFanX, mp.fx));
+    const fy = mp.fy;
     const node = document.createElement("button");
     node.type = "button";
     node.className = `qe-fan-node qe-main ${it.isMore ? "is-more" : ""}`;
@@ -2806,9 +2963,11 @@ function buildQuickEntryUI() {
   });
   document.getElementById("btn-jump-today")?.addEventListener("click", () => goToToday());
 
+  let searchDebounceTimer = null;
   document.getElementById("inp-tx-search")?.addEventListener("input", (e) => {
     searchQuery = e.target.value || "";
-    patchLedgerAndBalances();
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => patchLedgerAndBalances(), 180);
   });
   document.querySelectorAll(".ftype-chip").forEach(chip => {
     chip.addEventListener("click", () => {
@@ -2922,22 +3081,22 @@ function buildQuickEntryUI() {
         <div id="qe-xfer-split-row" class="hidden qe-xfer-split-row">
           <div class="qe-xfer-amt-box">
             <span class="text-[10px] font-bold text-slate-400">轉出金額</span>
-            <div class="flex items-center justify-between gap-1">
-              <span id="qe-xfer-from-cur" class="cur-chip cur-TWD text-[10px]">TWD</span>
-              <span id="qe-xfer-out-preview" class="text-base font-extrabold text-cyan-400">0</span>
+            <div class="flex items-center justify-between gap-1.5">
+              <span id="qe-xfer-from-cur" class="cur-chip cur-TWD text-[10px] shrink-0">TWD</span>
+              <input type="text" inputmode="decimal" id="qe-xfer-out-inp" aria-label="轉出金額" placeholder="0" autocomplete="off" class="w-full min-w-0 text-right text-base font-extrabold text-cyan-400 bg-transparent border-0 p-0 focus:outline-none">
             </div>
           </div>
           <div class="qe-xfer-amt-box is-to">
-            <span class="text-[10px] font-bold text-slate-400">轉入金額</span>
-            <div class="flex items-center justify-between gap-1">
-              <span id="qe-xfer-to-cur" class="cur-chip cur-TWD text-[10px]">TWD</span>
-              <span id="qe-xfer-in-preview" class="text-base font-extrabold text-amber-400">0</span>
+            <span class="text-[10px] font-bold text-slate-400">轉入金額（跨幣可微調）</span>
+            <div class="flex items-center justify-between gap-1.5">
+              <span id="qe-xfer-to-cur" class="cur-chip cur-TWD text-[10px] shrink-0">TWD</span>
+              <input type="text" inputmode="decimal" id="qe-xfer-in-inp" aria-label="轉入金額" placeholder="0" autocomplete="off" class="w-full min-w-0 text-right text-base font-extrabold text-amber-400 bg-transparent border-0 p-0 focus:outline-none">
             </div>
           </div>
         </div>
 
         <div id="qe-single-amt-row" class="qe-amt-row">
-          <div class="qe-photo-wrap">
+          <div id="qe-photo-wrap" class="qe-photo-wrap">
             <label for="qe-photo-inp" title="附加照片（只存在這台裝置）" class="qe-photo-tile"><i data-lucide="camera" class="w-5 h-5"></i><span>照片</span></label>
             <input type="file" id="qe-photo-inp" accept="image/*" class="hidden">
             <div id="qe-photo-preview" class="hidden qe-photo-prev">
@@ -2946,7 +3105,7 @@ function buildQuickEntryUI() {
             </div>
           </div>
           <div class="qe-amt-col">
-            <div class="qe-amt-box">
+            <div id="qe-amt-box" class="qe-amt-box">
               <select id="qe-cur-sel" aria-label="選擇幣別" class="qe-cur-pill cur-chip cur-TWD" style="cursor:pointer;border:1px solid currentColor;padding:3px 6px;border-radius:8px;font-size:11.5px;font-weight:800;background:var(--btn-sec-bg)">
                 ${SUPPORTED_CURRENCIES.map(c => `<option value="${c}">${c}</option>`).join("")}
               </select>
@@ -2968,7 +3127,7 @@ function buildQuickEntryUI() {
         <div id="qe-advanced-panel" class="qe-field-grid">
           <label class="qe-field"><span id="qe-acc-label">帳戶</span><select id="qe-acc-sel" aria-label="選擇帳戶"></select></label>
           <div id="qe-xfer-to-wrap" class="qe-field hidden"><span>轉入帳戶</span><select id="qe-to-acc-sel" aria-label="轉入帳戶"></select></div>
-          <label id="qe-fee-wrap" class="qe-field"><span>額外費用（手續費）</span><input type="number" inputmode="decimal" id="qe-fee-inp" aria-label="手續費" placeholder="0"></label>
+          <label id="qe-fee-wrap" class="qe-field"><span>額外費用（手續費）</span><input type="number" inputmode="decimal" min="0" id="qe-fee-inp" aria-label="手續費" placeholder="0"></label>
           <label class="qe-field"><span>商家</span><input type="text" id="qe-merchant-inp" aria-label="商家" placeholder="選填"></label>
           <label class="qe-field"><span>專案</span><select id="qe-proj-sel" aria-label="專案"></select></label>
           <div class="qe-field full qe-date-field">
@@ -3012,9 +3171,12 @@ function buildQuickEntryUI() {
   if (window.lucide) lucide.createIcons();
 
   const amtInp = document.getElementById("qe-amount-display");
+  const xferOutInp = document.getElementById("qe-xfer-out-inp");
+  const xferInInp = document.getElementById("qe-xfer-in-inp");
   amtInp?.addEventListener("input", () => {
     calcExpr = amtInp.value.replace(/[^\d.+\-*/×÷]/g, "");
     if (amtInp.value !== calcExpr) amtInp.value = calcExpr;
+    xferCustomToAmount = "";
     updateQuickSummary();
     if (pendingInvoiceNo) renderInvoiceBadge();
   });
@@ -3024,6 +3186,25 @@ function buildQuickEntryUI() {
       amtInp.blur();
       if (/[+\-*/×÷]/.test(calcExpr)) handleCalcKey("=");
     }
+  });
+  xferOutInp?.addEventListener("input", () => {
+    calcExpr = xferOutInp.value.replace(/[^\d.+\-*/×÷]/g, "");
+    if (xferOutInp.value !== calcExpr) xferOutInp.value = calcExpr;
+    if (amtInp) amtInp.value = calcExpr;
+    xferCustomToAmount = "";
+    updateQuickSummary({ skipOutSync: true });
+  });
+  xferOutInp?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      xferOutInp.blur();
+      if (/[+\-*/×÷]/.test(calcExpr)) handleCalcKey("=");
+    }
+  });
+  xferInInp?.addEventListener("input", () => {
+    const clean = xferInInp.value.replace(/[^\d.]/g, "");
+    if (xferInInp.value !== clean) xferInInp.value = clean;
+    xferCustomToAmount = clean;
   });
 
   const kpBar = document.getElementById("qe-kp-bar");
@@ -3060,9 +3241,7 @@ function buildQuickEntryUI() {
     });
   }
 
-  sheet.addEventListener("click", (e) => {
-    if (e.target === sheet) sheet.classList.add("hidden");
-  });
+  // 不監聽 backdrop 點擊關閉（保留編輯內容不因誤觸背景遺失，由 index.html NO_BACKDROP_CLOSE 統一控管）
   document.getElementById("qe-close-btn").addEventListener("click", () => sheet.classList.add("hidden"));
 
   document.getElementById("qe-photo-inp").addEventListener("change", async (e) => {
@@ -3198,15 +3377,25 @@ function setQuickType(t) {
   const isXfer = (t === "轉帳");
   const isInc = (t === "收入");
 
-  // 轉帳顯示雙圓帳戶卡與轉出/轉入金額列，隱藏分類格；收入/支出顯示分類格與單一金額列
+  // 轉帳顯示雙圓帳戶卡與可輸入的轉出/轉入金額列，隱藏分類格與單一金額框，但保留名稱列供填寫轉帳說明
   const xferCard = document.getElementById("qe-xfer-visual-card");
   const xferSplit = document.getElementById("qe-xfer-split-row");
   const singleRow = document.getElementById("qe-single-amt-row");
+  const photoWrap = document.getElementById("qe-photo-wrap");
+  const amtBox = document.getElementById("qe-amt-box");
   const mainChips = document.getElementById("qe-main-chips");
   const subChips = document.getElementById("qe-sub-chips");
   if (xferCard) { xferCard.classList.toggle("hidden", !isXfer); xferCard.style.display = isXfer ? "" : "none"; }
   if (xferSplit) { xferSplit.classList.toggle("hidden", !isXfer); xferSplit.style.display = isXfer ? "" : "none"; }
-  if (singleRow) { singleRow.classList.toggle("hidden", isXfer); singleRow.style.display = isXfer ? "none" : ""; }
+  if (photoWrap) { photoWrap.classList.toggle("hidden", isXfer); photoWrap.style.display = isXfer ? "none" : ""; }
+  if (amtBox) { amtBox.classList.toggle("hidden", isXfer); amtBox.style.display = isXfer ? "none" : ""; }
+  if (singleRow) {
+    singleRow.classList.remove("hidden");
+    singleRow.style.display = "";
+    singleRow.style.gridTemplateColumns = isXfer ? "1fr" : "";
+  }
+  const nameInp = document.getElementById("qe-name-input");
+  if (nameInp) nameInp.placeholder = isXfer ? "轉帳名稱/用途（例：繳卡費、換匯）" : "名稱（可選）";
   if (mainChips) { mainChips.classList.toggle("hidden", isXfer); mainChips.style.display = isXfer ? "none" : ""; }
   if (subChips) { subChips.classList.toggle("hidden", isXfer); subChips.style.display = isXfer ? "none" : ""; }
 
@@ -3265,8 +3454,11 @@ function handleCalcKey(k) {
   } else {
     calcExpr += k;
   }
+  xferCustomToAmount = "";
   const amtEl = document.getElementById("qe-amount-display");
   if (amtEl) amtEl.value = calcExpr;
+  const xferOutEl = document.getElementById("qe-xfer-out-inp");
+  if (xferOutEl) xferOutEl.value = calcExpr;
   updateQuickSummary();
   if (pendingInvoiceNo) renderInvoiceBadge();
 }
@@ -3289,6 +3481,9 @@ function openQuickSheet(editTx, presetSeed) {
   editingTxSnapshot = editTx ? { ...editTx } : null;
   currentType = seed?.type === "轉出" || seed?.type === "轉入" ? "轉帳" : (seed?.type || "支出");
   calcExpr = seed?.amount ? String(Math.abs(Number(seed.amount))) : "";
+  xferCustomToAmount = (editTx && editTx.toAmount !== undefined && editTx.toAmount !== null && editTx.toAmount !== "")
+    ? String(Math.abs(Number(editTx.toAmount)))
+    : "";
   selectedMainCat = seed?.mainCat || recentCats[0] || mains[0] || "飲食";
   selectedSubCat = seed?.subCat || (cats[selectedMainCat]?.[0]) || "午餐";
 
@@ -3311,8 +3506,13 @@ function openQuickSheet(editTx, presetSeed) {
   const accSel = document.getElementById("qe-acc-sel");
   const toSel = document.getElementById("qe-to-acc-sel");
   const optsHtml = accs.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
-  accSel.innerHTML = optsHtml;
-  toSel.innerHTML = optsHtml;
+  // Bug C3：編輯共同帳本對方交易或外部帳戶交易時，保留原帳戶選項，避免選單回退為空字串
+  const extraFromOpt = (defaultAcc && !accs.includes(defaultAcc))
+    ? `<option value="${esc(defaultAcc)}">原帳戶：${esc(defaultAcc)}</option>` : "";
+  const extraToOpt = (defaultToAcc && !accs.includes(defaultToAcc))
+    ? `<option value="${esc(defaultToAcc)}">原帳戶：${esc(defaultToAcc)}</option>` : "";
+  accSel.innerHTML = extraFromOpt + optsHtml;
+  toSel.innerHTML = extraToOpt + optsHtml;
   accSel.value = defaultAcc;
   toSel.value = defaultToAcc;
 
@@ -3341,6 +3541,8 @@ function openQuickSheet(editTx, presetSeed) {
   document.getElementById("qe-note-inp").value = editTx?.note || seed?.note || "";
   const amtEl = document.getElementById("qe-amount-display");
   if (amtEl) amtEl.value = calcExpr;
+  const xferOutEl = document.getElementById("qe-xfer-out-inp");
+  if (xferOutEl) xferOutEl.value = calcExpr;
 
   resetPhotoUI();
   if (editTx?.hasPhoto && editTx.id) {
@@ -3536,7 +3738,7 @@ function renderCategoryChips() {
   });
 }
 
-function updateQuickSummary() {
+function updateQuickSummary(opts = {}) {
   const acc = document.getElementById("qe-acc-sel")?.value || "現金";
   const toAcc = document.getElementById("qe-to-acc-sel")?.value || "";
   const isXfer = currentType === "轉帳";
@@ -3568,12 +3770,17 @@ function updateQuickSummary() {
     const convertedIn = fromCur === toCur ? numClean : (Math.round(((numClean * rFrom) / (rTo || 1)) * 100) / 100);
     const fCurEl = document.getElementById("qe-xfer-from-cur");
     const tCurEl = document.getElementById("qe-xfer-to-cur");
-    const outPrev = document.getElementById("qe-xfer-out-preview");
-    const inPrev = document.getElementById("qe-xfer-in-preview");
-    if (fCurEl) { fCurEl.textContent = fromCur; fCurEl.className = `cur-chip cur-${fromCur} text-[10px]`; }
-    if (tCurEl) { tCurEl.textContent = toCur; tCurEl.className = `cur-chip cur-${toCur} text-[10px]`; }
-    if (outPrev) outPrev.textContent = numClean.toLocaleString();
-    if (inPrev) inPrev.textContent = convertedIn.toLocaleString();
+    const outInp = document.getElementById("qe-xfer-out-inp");
+    const inInp = document.getElementById("qe-xfer-in-inp");
+    if (fCurEl) { fCurEl.textContent = fromCur; fCurEl.className = `cur-chip cur-${fromCur} text-[10px] shrink-0`; }
+    if (tCurEl) { tCurEl.textContent = toCur; tCurEl.className = `cur-chip cur-${toCur} text-[10px] shrink-0`; }
+    if (outInp && !opts.skipOutSync) outInp.value = calcExpr;
+    if (inInp) {
+      inInp.readOnly = (fromCur === toCur);
+      inInp.value = (fromCur !== toCur && xferCustomToAmount)
+        ? xferCustomToAmount
+        : (numClean > 0 ? String(convertedIn) : "");
+    }
   }
   document.getElementById("qe-sel-summary").textContent = isXfer
     ? `轉帳 · ${accPart}${fxHint}`
@@ -3581,7 +3788,9 @@ function updateQuickSummary() {
 }
 
 async function saveCurrentAsPreset() {
-  const rawInput = document.getElementById("qe-amount-display")?.value ?? calcExpr;
+  const rawInput = (currentType === "轉帳"
+    ? document.getElementById("qe-xfer-out-inp")?.value
+    : document.getElementById("qe-amount-display")?.value) ?? calcExpr;
   const expr = String(rawInput || "").trim();
   const evalAmt = /[+\-*/×÷]/.test(expr) ? evaluateSafeMath(expr) : parseFloat(expr);
   const amt = isFinite(evalAmt) && evalAmt > 0 ? Math.round(evalAmt * 100) / 100 : 0;
@@ -3604,7 +3813,11 @@ async function saveCurrentAsPreset() {
 }
 
 async function commitQuickTx(keepOpen) {
-  const rawInput = document.getElementById("qe-amount-display")?.value ?? calcExpr;
+  if (qeSaving) return;
+  const isXfer = currentType === "轉帳";
+  const rawInput = (isXfer
+    ? (document.getElementById("qe-xfer-out-inp")?.value ?? document.getElementById("qe-amount-display")?.value)
+    : document.getElementById("qe-amount-display")?.value) ?? calcExpr;
   calcExpr = String(rawInput || "").trim();
   if (/[+\-*/×÷]/.test(calcExpr)) handleCalcKey("=");
   const amt = parseFloat(calcExpr);
@@ -3615,149 +3828,200 @@ async function commitQuickTx(keepOpen) {
   if (!uid) return window.showToast("目前為離線快取檢視，請連網登入後再儲存記帳", true);
   const now = new Date();
   const acc = document.getElementById("qe-acc-sel").value;
-  const isXfer = currentType === "轉帳";
   const toAcc = isXfer ? document.getElementById("qe-to-acc-sel").value : "";
   if (isXfer && (!acc || !toAcc || acc === toAcc)) {
     return alert("請選擇兩個不同的轉出與轉入帳戶");
   }
 
-  const finalMainCat = isXfer ? "其他" : selectedMainCat;
-  const finalSubCat = isXfer ? "轉帳/調整" : selectedSubCat;
-  const chosenCur = document.getElementById("qe-cur-sel")?.value || currentCurrency || detectCurrencyByAccount(acc);
-  const nameVal = document.getElementById("qe-name-input").value.trim() || (isXfer ? `${acc}→${toAcc}` : finalSubCat);
-  const projVal = document.getElementById("qe-proj-sel").value || "";
-  const tagsVal = document.getElementById("qe-tags-inp").value.trim() || "";
-  const noteVal = document.getElementById("qe-note-inp").value.trim() || "";
-  const feeVal = parseFloat(document.getElementById("qe-fee-inp").value) || 0;
-  const pickedDate = normalizeIsoDateShared(document.getElementById("qe-date-inp").value || formatIsoDate(now));
-  const merchantVal = document.getElementById("qe-merchant-inp").value.trim();
-  const timeInpVal = document.getElementById("qe-time-inp").value || "";
+  const rawFee = parseFloat(document.getElementById("qe-fee-inp").value);
+  if (!isNaN(rawFee) && rawFee < 0) {
+    return alert("手續費不可為負數，若為回饋或折抵請使用支出/收入或調整金額");
+  }
+  const feeVal = isNaN(rawFee) ? 0 : Math.max(0, round2(rawFee));
 
-  // 跨幣別轉帳：保留目標幣別與換算後入帳金額（向後相容同幣別轉帳）
-  let xferExtra = {};
-  if (isXfer && toAcc) {
-    const fromCur = detectCurrencyByAccount(acc);
-    const toCur = detectCurrencyByAccount(toAcc);
-    if (fromCur !== toCur) {
-      const fxRates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
-      const converted = convertCurrency(amt, chosenCur || fromCur, toCur, fxRates);
-      xferExtra = { toAmount: converted, toCurrency: toCur };
+  qeSaving = true;
+  const saveBtns = [
+    document.getElementById("qe-save-btn"),
+    document.getElementById("qe-save-top"),
+    document.getElementById("qe-save-again-btn")
+  ].filter(Boolean);
+  saveBtns.forEach(b => { b.disabled = true; b.style.opacity = "0.6"; });
+
+  try {
+    const finalMainCat = isXfer ? "其他" : selectedMainCat;
+    const finalSubCat = isXfer ? "轉帳/調整" : selectedSubCat;
+    const chosenCur = isXfer
+      ? detectCurrencyByAccount(acc)
+      : (document.getElementById("qe-cur-sel")?.value || currentCurrency || detectCurrencyByAccount(acc));
+    const nameVal = document.getElementById("qe-name-input").value.trim() || (isXfer ? `${acc}→${toAcc}` : finalSubCat);
+    const projVal = document.getElementById("qe-proj-sel").value || "";
+    const tagsVal = document.getElementById("qe-tags-inp").value.trim() || "";
+    const noteVal = document.getElementById("qe-note-inp").value.trim() || "";
+    const pickedDate = normalizeIsoDateShared(document.getElementById("qe-date-inp").value || formatIsoDate(now));
+    const merchantVal = document.getElementById("qe-merchant-inp").value.trim();
+    const timeInpVal = document.getElementById("qe-time-inp").value || "";
+    const fxRates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+
+    // 跨幣別轉帳：保留目標幣別與換算（或手動微調）後入帳金額；同幣別轉帳清除殘留 toAmount
+    let xferExtra = {};
+    if (isXfer && toAcc) {
+      const fromCur = detectCurrencyByAccount(acc);
+      const toCur = detectCurrencyByAccount(toAcc);
+      if (fromCur !== toCur) {
+        const customInNum = parseFloat(xferCustomToAmount || document.getElementById("qe-xfer-in-inp")?.value || "");
+        const converted = (isFinite(customInNum) && customInNum > 0)
+          ? round2(customInNum)
+          : convertCurrency(amt, chosenCur || fromCur, toCur, fxRates);
+        xferExtra = { toAmount: converted, toCurrency: toCur };
+      } else {
+        xferExtra = { toAmount: 0, toCurrency: "" };
+      }
     }
-  }
 
-  selectedIsoDay = pickedDate;
-  ledgerViewMode = "day";
-  if (!isXfer) {
-    lastCatAccMap[`${selectedMainCat}::${selectedSubCat}`] = { account: acc, project: projVal };
-    recentCats = [selectedMainCat, ...recentCats.filter(c => c !== selectedMainCat)].slice(0, 8);
-    saveLocalMeta();
-  }
-
-  // 修正：從「帳戶明細」編輯交易時，依原交易的 _book 寫回正確的帳本，且不把 _book 寫進 Firestore
-  const targetBookId = (editingTxSnapshot && editingTxSnapshot._book) ? editingTxSnapshot._book : state.activeBookId;
-  const isShared = targetBookId !== "personal";
-  let savedTxId = null;
-  let finalTxRecord = null;
-
-  if (editingTxSnapshot) {
-    const origTime = timeInpVal || editingTxSnapshot.time || `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-    const parsedTs = Date.parse(`${pickedDate.replace(/-/g, "/")} ${origTime}`);
-    const payload = {
-      ...editingTxSnapshot,
-      type: currentType,
-      account: acc,
-      toAccount: toAcc,
-      currency: chosenCur,
-      amount: amt,
-      fee: feeVal,
-      mainCat: finalMainCat,
-      subCat: finalSubCat,
-      name: nameVal,
-      merchant: merchantVal,
-      date: pickedDate,
-      time: origTime,
-      ts: !isNaN(parsedTs) ? parsedTs : (editingTxSnapshot.ts || Date.now()),
-      project: projVal,
-      tags: tagsVal,
-      note: noteVal,
-      invoiceNo: pendingInvoiceNo || "",
-      hasPhoto: pendingPhotoBlob ? true : (pendingPhotoRemoved ? false : !!editingTxSnapshot.hasPhoto),
-      ...xferExtra,
-      updatedAt: now.toISOString()
-    };
-    delete payload.id;
-    delete payload._book;
-
-    if (isShared) await updateDoc(doc(db, "sharedBooks", targetBookId, "transactions", editingTxSnapshot.id), payload);
-    else await updateDoc(doc(db, "users", uid, "transactions", editingTxSnapshot.id), payload);
-    savedTxId = editingTxSnapshot.id;
-    finalTxRecord = { id: savedTxId, ...payload };
-    editingTxSnapshot = null;
-  } else {
-    const timeStr = timeInpVal || `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-    const parsedTs = Date.parse(`${pickedDate.replace(/-/g, "/")} ${timeStr}`);
-    const payload = {
-      type: currentType,
-      account: acc,
-      toAccount: toAcc,
-      currency: chosenCur,
-      amount: amt,
-      fee: feeVal,
-      discount: 0,
-      mainCat: finalMainCat,
-      subCat: finalSubCat,
-      name: nameVal,
-      merchant: merchantVal,
-      date: pickedDate,
-      time: timeStr,
-      ts: !isNaN(parsedTs) ? parsedTs : Date.now(),
-      project: projVal,
-      tags: tagsVal,
-      note: noteVal,
-      payerEmail: state.currentUser?.email || auth.currentUser?.email || "",
-      payerLabel: state.currentUser?.email || auth.currentUser?.email || "",
-      hasPhoto: !!pendingPhotoBlob,
-      ...(pendingInvoiceNo ? { invoiceNo: pendingInvoiceNo } : {}),
-      ...xferExtra,
-      updatedAt: now.toISOString()
-    };
-
-    const newRef = isShared
-      ? await addDoc(collection(db, "sharedBooks", targetBookId, "transactions"), payload)
-      : await addDoc(collection(db, "users", uid, "transactions"), payload);
-    savedTxId = newRef.id;
-    finalTxRecord = { id: savedTxId, ...payload };
-  }
-
-  if (savedTxId) {
-    try {
-      if (pendingPhotoBlob) { await PhotoDB.put(savedTxId, pendingPhotoBlob); revokePhotoUrlById(savedTxId); }
-      else if (pendingPhotoRemoved) { await PhotoDB.del(savedTxId); revokePhotoUrlById(savedTxId); }
-    } catch (e) {
-      window.showToast("記帳已儲存，但照片存入本機失敗（可能儲存空間不足）", true);
+    selectedIsoDay = pickedDate;
+    ledgerViewMode = "day";
+    if (!isXfer) {
+      lastCatAccMap[`${selectedMainCat}::${selectedSubCat}`] = { account: acc, project: projVal };
+      recentCats = [selectedMainCat, ...recentCats.filter(c => c !== selectedMainCat)].slice(0, 8);
+      saveLocalMeta();
     }
-  }
-  resetPhotoUI();
-  pendingInvoiceNo = "";
-  renderInvoiceBadge();
 
-  if (finalTxRecord) {
-    window.__FINANCE_APP__?.upsertLocalTx?.(finalTxRecord, targetBookId);
-  }
+    // 修正：從「帳戶明細」編輯交易時，依原交易的 _book 寫回正確的帳本，且不把 _book 寫進 Firestore
+    const prevSnapshot = editingTxSnapshot ? { ...editingTxSnapshot } : null;
+    const targetBookId = (prevSnapshot && prevSnapshot._book) ? prevSnapshot._book : state.activeBookId;
+    const isShared = targetBookId !== "personal";
+    let savedTxId = null;
+    let finalTxRecord = null;
+    let writeResult = { queuedOffline: false };
 
-  window.showToast(`已儲存 ${currentType} ${chosenCur} ${amt.toLocaleString()}`);
+    if (prevSnapshot) {
+      const origTime = timeInpVal || prevSnapshot.time || `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      const parsedTs = Date.parse(`${pickedDate.replace(/-/g, "/")} ${origTime}`);
+      const basePayload = {
+        ...prevSnapshot,
+        type: currentType,
+        account: acc,
+        toAccount: toAcc,
+        currency: chosenCur,
+        amount: amt,
+        fee: feeVal,
+        mainCat: finalMainCat,
+        subCat: finalSubCat,
+        name: nameVal,
+        merchant: merchantVal,
+        date: pickedDate,
+        time: origTime,
+        ts: !isNaN(parsedTs) ? parsedTs : (prevSnapshot.ts || Date.now()),
+        project: projVal,
+        tags: tagsVal,
+        note: noteVal,
+        invoiceNo: pendingInvoiceNo || "",
+        hasPhoto: pendingPhotoBlob ? true : (pendingPhotoRemoved ? false : !!prevSnapshot.hasPhoto),
+        ...xferExtra,
+        updatedAt: now.toISOString()
+      };
+      delete basePayload.id;
+      delete basePayload._book;
+      // 若幣別或金額異動，重算鎖定匯率；否則保留歷史鎖定匯率
+      const fxChanged = basePayload.currency !== prevSnapshot.currency || Number(basePayload.amount) !== Number(prevSnapshot.amount) || Number(basePayload.fee) !== Number(prevSnapshot.fee);
+      const payload = fxChanged ? applyLockedFxToTx({ ...basePayload, fxRate: undefined, twdAmount: undefined }, fxRates) : applyLockedFxToTx(basePayload, fxRates);
 
-  if (keepOpen) {
-    calcExpr = "";
-    const amtEl = document.getElementById("qe-amount-display");
-    if (amtEl) amtEl.value = "";
-    document.getElementById("qe-name-input").value = "";
-    document.getElementById("qe-merchant-inp").value = "";
-    document.getElementById("qe-fee-inp").value = "";
-    document.getElementById("qe-tags-inp").value = "";
-    document.getElementById("qe-note-inp").value = "";
-  } else {
-    document.getElementById("qe-modal").classList.add("hidden");
+      savedTxId = prevSnapshot.id;
+      // 照片先寫入本機 IndexedDB，避免離線或中斷造成照片遺失
+      try {
+        if (pendingPhotoBlob) { await PhotoDB.put(savedTxId, pendingPhotoBlob); revokePhotoUrlById(savedTxId); }
+        else if (pendingPhotoRemoved) { await PhotoDB.del(savedTxId); revokePhotoUrlById(savedTxId); }
+      } catch (e) {
+        window.showToast("照片存入本機失敗（可能儲存空間不足），帳務將繼續儲存", true);
+      }
+
+      const targetRef = isShared
+        ? doc(db, "sharedBooks", targetBookId, "transactions", savedTxId)
+        : doc(db, "users", uid, "transactions", savedTxId);
+      sparkQuota.recordWrite(1);
+      writeResult = await offlineSafeWrite(updateDoc(targetRef, payload));
+      finalTxRecord = { id: savedTxId, ...payload };
+      editingTxSnapshot = null;
+    } else {
+      const timeStr = timeInpVal || `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      const parsedTs = Date.parse(`${pickedDate.replace(/-/g, "/")} ${timeStr}`);
+      const payload = applyLockedFxToTx({
+        type: currentType,
+        account: acc,
+        toAccount: toAcc,
+        currency: chosenCur,
+        amount: amt,
+        fee: feeVal,
+        discount: 0,
+        mainCat: finalMainCat,
+        subCat: finalSubCat,
+        name: nameVal,
+        merchant: merchantVal,
+        date: pickedDate,
+        time: timeStr,
+        ts: !isNaN(parsedTs) ? parsedTs : Date.now(),
+        project: projVal,
+        tags: tagsVal,
+        note: noteVal,
+        payerEmail: state.currentUser?.email || auth.currentUser?.email || "",
+        payerLabel: state.currentUser?.email || auth.currentUser?.email || "",
+        hasPhoto: !!pendingPhotoBlob,
+        ...(pendingInvoiceNo ? { invoiceNo: pendingInvoiceNo } : {}),
+        ...xferExtra,
+        updatedAt: now.toISOString()
+      }, fxRates);
+
+      // 預先產生 doc ID 並先將照片寫入 IndexedDB，再用 setDoc 離線安全寫入
+      const targetCol = isShared
+        ? collection(db, "sharedBooks", targetBookId, "transactions")
+        : collection(db, "users", uid, "transactions");
+      const newRef = doc(targetCol);
+      savedTxId = newRef.id;
+      if (pendingPhotoBlob) {
+        try { await PhotoDB.put(savedTxId, pendingPhotoBlob); revokePhotoUrlById(savedTxId); }
+        catch (e) { window.showToast("照片存入本機失敗（可能儲存空間不足），帳務將繼續儲存", true); }
+      }
+      sparkQuota.recordWrite(1);
+      writeResult = await offlineSafeWrite(setDoc(newRef, payload));
+      finalTxRecord = { id: savedTxId, ...payload };
+    }
+
+    resetPhotoUI();
+    pendingInvoiceNo = "";
+    xferCustomToAmount = "";
+    renderInvoiceBadge();
+
+    if (finalTxRecord) {
+      window.__FINANCE_APP__?.upsertLocalTx?.(finalTxRecord, targetBookId);
+      await cascadeTxDeltaDiff(prevSnapshot, finalTxRecord, state, targetBookId);
+    }
+
+    window.showToast(
+      `已儲存 ${currentType} ${chosenCur} ${amt.toLocaleString()}${writeResult?.queuedOffline ? "（離線排隊，連網後自動同步）" : ""}`
+    );
+
+    if (keepOpen) {
+      calcExpr = "";
+      const amtEl = document.getElementById("qe-amount-display");
+      if (amtEl) amtEl.value = "";
+      const xOut = document.getElementById("qe-xfer-out-inp");
+      if (xOut) xOut.value = "";
+      const xIn = document.getElementById("qe-xfer-in-inp");
+      if (xIn) xIn.value = "";
+      document.getElementById("qe-name-input").value = "";
+      document.getElementById("qe-merchant-inp").value = "";
+      document.getElementById("qe-fee-inp").value = "";
+      document.getElementById("qe-tags-inp").value = "";
+      document.getElementById("qe-note-inp").value = "";
+    } else {
+      document.getElementById("qe-modal").classList.add("hidden");
+    }
+  } catch (err) {
+    console.error("commitQuickTx failed:", err);
+    window.showToast("儲存失敗：" + (err?.message || "請稍後再試"), true);
+  } finally {
+    qeSaving = false;
+    saveBtns.forEach(b => { b.disabled = false; b.style.opacity = ""; });
   }
 }
 
@@ -3860,56 +4124,84 @@ function openAdjustAccountBalanceSheet(accItem, mIdx, monthStr) {
   inp.addEventListener("input", refreshDiff);
   refreshDiff();
 
+  let adjBusy = false;
   sheet.querySelector("#adj-save-snap").onclick = async () => {
+    if (adjBusy) return;
     const target = parseFloat(inp.value);
     if (isNaN(target)) return window.showToast("請輸入有效數字", true);
     const st = window.__FINANCE_APP__?.getState?.();
     const targetAcc = st?.globalData?.assets?.accounts?.find(a => a.name === accItem.name);
     if (!targetAcc) return;
-    // 修正重複計算：liveBalance = snapshot + monthDelta，故調整後期初快照 = target - monthDelta
-    const prevSnap = Number(targetAcc.values?.[mIdx] || 0);
-    const monthDelta = Number(accItem.val || 0) - prevSnap;
-    targetAcc.values[mIdx] = round2(target - monthDelta);
-    await window.__FINANCE_APP__?.saveOverview?.();
-    close();
-    patchLedgerAndBalances();
-    window.showToast(`已更新「${accItem.name}」帳面餘額為 ${target.toLocaleString()}`);
+    adjBusy = true;
+    try {
+      // 修正重複計算：liveBalance = snapshot + monthDelta，故調整後期初快照 = target - monthDelta
+      const prevSnap = Number(targetAcc.values?.[mIdx] || 0);
+      const monthDelta = Number(accItem.val || 0) - prevSnap;
+      const newSnap = round2(target - monthDelta);
+      const snapDiff = round2(newSnap - prevSnap);
+      targetAcc.values[mIdx] = newSnap;
+      // 若修改的是過去月份快照，將差額同步順延至後續月份期初快照
+      const monthsLen = st?.globalData?.assets?.months?.length || 0;
+      if (Math.abs(snapDiff) >= 0.005 && mIdx < monthsLen - 1) {
+        for (let i = mIdx + 1; i < monthsLen; i++) {
+          targetAcc.values[i] = round2((Number(targetAcc.values[i]) || 0) + snapDiff);
+        }
+      }
+      await window.__FINANCE_APP__?.saveOverview?.();
+      close();
+      patchLedgerAndBalances();
+      window.showToast(`已更新「${accItem.name}」帳面餘額為 ${target.toLocaleString()}`);
+    } finally {
+      adjBusy = false;
+    }
   };
 
   sheet.querySelector("#adj-save-tx").onclick = async () => {
+    if (adjBusy) return;
     const target = parseFloat(inp.value);
     if (isNaN(target)) return window.showToast("請輸入有效數字", true);
     const diff = Math.round((target - curVal) * 100) / 100;
     if (diff === 0) { close(); return window.showToast("金額未變更"); }
     const uid = auth.currentUser?.uid;
     if (!uid) return window.showToast("尚未登入", true);
-    const now = new Date();
-    const isInc = diff > 0;
-    const payload = {
-      type: isInc ? "收入" : "支出",
-      account: accItem.name,
-      toAccount: "",
-      currency: accItem.fx.cur,
-      amount: Math.abs(diff),
-      fee: 0,
-      discount: 0,
-      mainCat: "其他",
-      subCat: "轉帳/調整",
-      name: `餘額調整（盤點 ${target.toLocaleString()}）`,
-      merchant: "",
-      date: selectedIsoDay || formatIsoDate(now),
-      time: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
-      ts: Date.now(),
-      project: "",
-      tags: "#餘額調整",
-      payerEmail: auth.currentUser?.email || "",
-      payerLabel: auth.currentUser?.email || "",
-      hasPhoto: false,
-      updatedAt: now.toISOString()
-    };
-    const ref = await addDoc(collection(db, "users", uid, "transactions"), payload);
-    window.__FINANCE_APP__?.upsertLocalTx?.({ id: ref.id, ...payload }, "personal");
-    close();
-    window.showToast(`已記錄餘額調整 ${isInc ? "+" : "-"}${Math.abs(diff).toLocaleString()}`);
+    adjBusy = true;
+    try {
+      const st = window.__FINANCE_APP__?.getState?.();
+      const now = new Date();
+      const isInc = diff > 0;
+      const txDate = selectedIsoDay || formatIsoDate(now);
+      const payload = applyLockedFxToTx({
+        type: isInc ? "收入" : "支出",
+        account: accItem.name,
+        toAccount: "",
+        currency: accItem.fx.cur,
+        amount: Math.abs(diff),
+        fee: 0,
+        discount: 0,
+        mainCat: "其他",
+        subCat: "轉帳/調整",
+        name: `餘額調整（盤點 ${target.toLocaleString()}）`,
+        merchant: "",
+        date: txDate,
+        time: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
+        ts: Date.now(),
+        project: "",
+        tags: "#餘額調整",
+        payerEmail: auth.currentUser?.email || "",
+        payerLabel: auth.currentUser?.email || "",
+        hasPhoto: false,
+        updatedAt: now.toISOString()
+      }, st?.forexRates);
+      const ref = doc(collection(db, "users", uid, "transactions"));
+      sparkQuota.recordWrite(1);
+      await offlineSafeWrite(setDoc(ref, payload));
+      const rec = { id: ref.id, ...payload };
+      window.__FINANCE_APP__?.upsertLocalTx?.(rec, "personal");
+      await cascadeTxDeltaDiff(null, rec, st, "personal");
+      close();
+      window.showToast(`已記錄餘額調整 ${isInc ? "+" : "-"}${Math.abs(diff).toLocaleString()}`);
+    } finally {
+      adjBusy = false;
+    }
   };
 }

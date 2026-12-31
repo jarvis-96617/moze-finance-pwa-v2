@@ -7,7 +7,10 @@ import {
 import {
   PhotoDB, CSV_HEADERS, toCsvLine, decodeCsvBuffer, parseMozeCsv, pairMozeTransfers,
   buildMozeCsvString, computePreMonthSnapshots, normalizeIsoDate, monthLabelToYmPrefix,
-  getDayDiffLocal, fmtLocalIso, normalizeOverviewArrays, round2, refreshIcons
+  getDayDiffLocal, fmtLocalIso, normalizeOverviewArrays, round2, refreshIcons,
+  getNetTxAmount, applyLockedFxToTx, detectAccountCurrency, computeSingleTxAccountDeltas,
+  suggestSimilarAccountMatches, classifyCsvDuplicates, buildMozeReconciliationReport,
+  sparkQuota
 } from "./js/utils.js";
 
 const app = getApps()[0];
@@ -15,6 +18,7 @@ const auth = getAuth(app);
 const db = getFirestore(app);
 
 const BACKUP_META_KEY = "mozeLastBackupIso";
+const LAST_MOZE_RECON_KEY = "valtLastMozeReconV2";
 const BACKUP_INTERVAL_DAYS = 7;
 
 let notifyRules = [];
@@ -44,6 +48,7 @@ window.addEventListener("finance:logout", () => {
   notifyRules = [];
   pendingDrafts = [];
   stage3Booted = false;
+  try { localStorage.removeItem(LAST_MOZE_RECON_KEY); } catch (e) {}
 });
 bootStage3();
 
@@ -147,13 +152,26 @@ function injectStage3Modals() {
       </div>
 
       <div class="p-3 rounded-2xl bg-slate-800/50 border space-y-2.5">
-        <div class="font-bold text-cyan-400">二、匯入歷史 CSV（支援智慧重複偵測）</div>
-        <p class="text-slate-400">支援 UTF-8 / Big5 編碼與 16 欄位解析。完全相同的紀錄會自動略過；同日、同帳戶、同金額的疑似重複紀錄會跳出視窗供您確認。</p>
+        <div class="flex items-center justify-between gap-2">
+          <div class="font-bold text-cyan-400">二、MOZE / 歷史 CSV 無痛匯入</div>
+          <button type="button" id="btn-open-last-recon" class="px-2 py-1 rounded-lg btn-secondary text-[11px] font-bold">上次對帳表</button>
+        </div>
+        <p class="text-slate-400">支援 UTF-8 / Big5、未來分期自動區隔、外幣刷台幣卡主幣別保護，並提供<b>相似帳戶／信用卡一鍵批次對應</b>與<b>重複明細批次處理</b>。</p>
         <input type="file" id="inp-moze-csv" accept=".csv,text/csv" class="w-full p-2">
+        <div class="grid grid-cols-2 gap-1.5 pt-0.5">
+          <label class="p-2 rounded-xl border border-cyan-500/30 bg-slate-900/40 cursor-pointer flex items-start gap-1.5">
+            <input type="radio" name="csv-import-mode" value="rebuild" checked class="mt-0.5">
+            <span><b class="text-cyan-300 block">完整重建（MOZE 轉移）</b><span class="text-[10px] text-slate-400">錨定初始金額並反推當月期初快照</span></span>
+          </label>
+          <label class="p-2 rounded-xl border border-slate-700/60 bg-slate-900/40 cursor-pointer flex items-start gap-1.5">
+            <input type="radio" name="csv-import-mode" value="incremental" class="mt-0.5">
+            <span><b class="text-emerald-300 block">增量補入（日常補帳）</b><span class="text-[10px] text-slate-400">僅寫入新明細，不覆蓋既有餘額快照</span></span>
+          </label>
+        </div>
         <div class="flex flex-col gap-1.5">
-          <label class="flex items-center gap-2"><input type="checkbox" id="chk-csv-import-tx" checked> <span>寫入全部交易明細至 Firestore（智慧過濾重複）</span></label>
+          <label class="flex items-center gap-2"><input type="checkbox" id="chk-csv-import-tx" checked> <span>寫入交易明細至 Firestore（Multiset 智慧過濾重複，保留同日多筆合法消費）</span></label>
           <label class="flex items-center gap-2"><input type="checkbox" id="chk-csv-auto-cat" checked> <span>自動建立 CSV 中尚未存在的主類別與子類別</span></label>
-          <label class="flex items-center gap-2"><input type="checkbox" id="chk-csv-recalc-bal" checked> <span>依全部紀錄加總（含初始金額）更新當月帳戶餘額</span></label>
+          <label class="flex items-center gap-2"><input type="checkbox" id="chk-csv-recalc-bal" checked> <span>依全部紀錄加總（含初始金額，不含未來分期）更新當月帳戶期初快照</span></label>
         </div>
         <div id="csv-preview-box" class="hidden p-2.5 rounded-xl bg-slate-900/60 border space-y-1.5"></div>
         <div id="csv-progress-wrap" class="hidden p-2.5 rounded-xl bg-slate-900/60 border space-y-1.5">
@@ -181,6 +199,12 @@ function injectStage3Modals() {
   </div>
   `;
   document.body.appendChild(wrap);
+  wrap.querySelectorAll('input[name="csv-import-mode"]').forEach(r => {
+    r.addEventListener("change", () => {
+      const recalcChk = document.getElementById("chk-csv-recalc-bal");
+      if (recalcChk) recalcChk.checked = (r.value === "rebuild");
+    });
+  });
   bindCsvEvents();
 }
 
@@ -199,19 +223,7 @@ async function setCsvProgress(pct, labelText) {
 }
 
 function normalizeDateSlash(d) {
-  const p = String(d || "").replace(/\//g, "-").trim().split("-");
-  if (p.length !== 3) return String(d || "").trim();
-  let y = parseInt(p[0], 10);
-  if (!isNaN(y) && y < 1911) y += 1911;
-  return `${y || p[0]}-${p[1].padStart(2, "0")}-${p[2].padStart(2, "0")}`;
-}
-
-function normAccName(acc) {
-  // 統一帳戶比對（忽略括號、橫線與空白差異，並做常見別名正規化）
-  return String(acc || "")
-    .replace(/[\s\-_()（）]/g, "")
-    .replace(/銀行/g, "")
-    .toLowerCase();
+  return normalizeIsoDate(d);
 }
 
 function normTypeGroup(t) {
@@ -231,26 +243,118 @@ function buildTxFingerprint(item) {
   ].join("|");
 }
 
-// 智慧比對指紋 1（含帳戶）：同日期 + 正規化帳戶 + 同類型 + 同金額
-function buildSmartDupKey(item) {
-  return [
-    normalizeDateSlash(item.date),
-    normAccName(item.account),
-    normTypeGroup(item.type),
-    String(Math.round(Math.abs(Number(item.amount || 0)) * 100) / 100)
-  ].join("|");
+// 批次相似帳戶／信用卡對應視窗（免一筆筆點，預設套用系統建議，一鍵批次切換或微調）
+function askBatchAccountMapping(suggestions, existingAccs) {
+  return new Promise((resolve) => {
+    document.getElementById("csv-acc-map-modal")?.remove();
+    const wrap = document.createElement("div");
+    wrap.id = "csv-acc-map-modal";
+    wrap.setAttribute("role", "dialog");
+    wrap.setAttribute("aria-modal", "true");
+    wrap.className = "fixed inset-0 bg-black/70 flex items-end sm:items-center justify-center p-0 sm:p-4";
+    wrap.style.zIndex = "86";
+
+    const exNames = (existingAccs || []).map(a => typeof a === "string" ? a : a.name).filter(Boolean);
+    const strongCount = suggestions.filter(s => s.suggestedAction === "merge").length;
+    const sorted = suggestions.slice().sort((a, b) => (b.suggestedAction === "merge" ? 1 : 0) - (a.suggestedAction === "merge" ? 1 : 0) || b.score - a.score);
+
+    const buildOptionVal = (s) => s.suggestedAction === "merge" && s.suggestedTarget ? `merge::${s.suggestedTarget}` : "create";
+
+    wrap.innerHTML = `
+      <div class="modal-sheet w-full max-w-xl px-5 max-h-[90vh] text-xs">
+        <div class="flex justify-between items-center border-b">
+          <div>
+            <h3 class="text-base font-bold text-cyan-400">批次處理匯入帳戶／信用卡（共 ${sorted.length} 個）</h3>
+            <p class="text-[11px] text-slate-400 mt-0.5">
+              偵測到 <b class="text-amber-300">${strongCount}</b> 個與既有帳戶／信用卡疑似相同，系統已預填建議處理方式，您只需一鍵套用或微調下拉選單。
+            </p>
+          </div>
+          <button type="button" id="amap-close-x" class="text-slate-400 p-1">✕</button>
+        </div>
+
+        <div class="modal-scroll-body space-y-2.5">
+          <div class="flex flex-wrap gap-1.5 pb-1">
+            <button type="button" id="amap-preset-suggest" class="px-2.5 py-1.5 rounded-lg btn-primary text-[11px] font-bold">套用全部系統建議（推薦）</button>
+            <button type="button" id="amap-preset-create" class="px-2.5 py-1.5 rounded-lg btn-secondary text-[11px] font-bold">全部建立為新帳戶</button>
+            <button type="button" id="amap-preset-skip-new" class="px-2.5 py-1.5 rounded-lg btn-secondary text-[11px] font-bold">僅合併相似，其餘略過</button>
+          </div>
+
+          <div class="space-y-2">
+            ${sorted.map((s, idx) => {
+              const isMerge = s.suggestedAction === "merge";
+              const defVal = buildOptionVal(s);
+              return `
+                <div class="p-2.5 rounded-xl border ${isMerge ? "border-amber-500/40 bg-amber-500/5" : "border-slate-700/60 bg-slate-800/40"} space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="min-w-0">
+                      <span class="font-bold text-sm text-slate-100">${escHtml(s.incomingName)}</span>
+                      <span class="ml-1 px-1.5 py-0.5 rounded bg-slate-700/60 text-[10px] font-bold text-slate-300">${escHtml(s.incomingCurrency || "TWD")}</span>
+                    </div>
+                    <span class="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full ${isMerge ? "bg-amber-500/20 text-amber-300" : "bg-cyan-500/20 text-cyan-300"}">
+                      ${isMerge ? `系統建議：合併（${s.score}%）` : "系統建議：建新帳戶"}
+                    </span>
+                  </div>
+                  <div class="text-[11px] text-slate-400">${escHtml(s.reason)}</div>
+                  <select class="amap-sel w-full p-1.5 text-xs font-semibold" data-aidx="${idx}" data-inc="${escHtml(s.incomingName)}" data-suggest="${escHtml(defVal)}">
+                    <option value="create" ${defVal === "create" ? "selected" : ""}>＋ 建立新帳戶「${escHtml(s.incomingName)}」</option>
+                    <option value="skip">✕ 略過此帳戶的明細</option>
+                    ${exNames.map(en => {
+                      const val = `merge::${en}`;
+                      const tag = (isMerge && en === s.suggestedTarget) ? "（系統建議）" : "";
+                      return `<option value="${escHtml(val)}" ${defVal === val ? "selected" : ""}>⇄ 合併至既有「${escHtml(en)}」${tag}</option>`;
+                    }).join("")}
+                  </select>
+                </div>`;
+            }).join("")}
+          </div>
+        </div>
+
+        <div class="modal-sticky-foot grid grid-cols-2 gap-2">
+          <button type="button" id="amap-cancel" class="py-2.5 rounded-xl btn-secondary font-bold">取消匯入</button>
+          <button type="button" id="amap-confirm" class="py-2.5 rounded-xl btn-primary font-bold">套用批次設定並繼續</button>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(wrap);
+    const onKey = (ev) => { if (ev.key === "Escape") finish(null); };
+    const finish = (result) => {
+      window.removeEventListener("keydown", onKey);
+      wrap.remove();
+      resolve(result);
+    };
+    window.addEventListener("keydown", onKey);
+
+    wrap.querySelector("#amap-preset-suggest").onclick = () => {
+      wrap.querySelectorAll(".amap-sel").forEach(sel => { sel.value = sel.dataset.suggest || "create"; });
+    };
+    wrap.querySelector("#amap-preset-create").onclick = () => {
+      wrap.querySelectorAll(".amap-sel").forEach(sel => { sel.value = "create"; });
+    };
+    wrap.querySelector("#amap-preset-skip-new").onclick = () => {
+      wrap.querySelectorAll(".amap-sel").forEach(sel => {
+        const sug = sel.dataset.suggest || "create";
+        sel.value = sug.startsWith("merge::") ? sug : "skip";
+      });
+    };
+    wrap.querySelector("#amap-close-x").onclick = () => finish(null);
+    wrap.querySelector("#amap-cancel").onclick = () => finish(null);
+    wrap.querySelector("#amap-confirm").onclick = () => {
+      const mapping = {};
+      wrap.querySelectorAll(".amap-sel").forEach(sel => {
+        const inc = sel.dataset.inc;
+        const val = sel.value;
+        if (val.startsWith("merge::")) mapping[inc] = { action: "merge", target: val.slice(7) };
+        else if (val === "skip") mapping[inc] = { action: "skip", target: "" };
+        else mapping[inc] = { action: "create", target: inc };
+      });
+      finish(mapping);
+    };
+  });
 }
 
-// 智慧比對指紋 2（跨帳戶/轉帳對應）：同日期 + 同金額（用於抓出 MOZE 轉出/轉入拆兩筆或帳戶名稱微調的重複）
-function buildDateAmtKey(item) {
-  return [
-    normalizeDateSlash(item.date),
-    String(Math.round(Math.abs(Number(item.amount || 0)) * 100) / 100)
-  ].join("|");
-}
-
-// 跳出確認視窗讓使用者勾選疑似重複的 CSV 紀錄
-function askConfirmSuspectDuplicates(suspectPairs) {
+// 批次確認疑似重複交易視窗（一鍵「套用系統建議 / 全部略過 / 全部匯入」，Esc/取消不卡死）
+function askConfirmSuspectDuplicates(suspectItems) {
   return new Promise((resolve) => {
     document.getElementById("csv-dup-confirm-modal")?.remove();
     const wrap = document.createElement("div");
@@ -264,52 +368,56 @@ function askConfirmSuspectDuplicates(suspectPairs) {
       <div class="modal-sheet w-full max-w-lg px-5 max-h-[90vh] text-xs">
         <div class="flex justify-between items-center border-b">
           <div>
-            <h3 class="text-base font-bold text-amber-400">偵測到 ${suspectPairs.length} 筆疑似重複紀錄</h3>
-            <p class="text-[11px] text-slate-400 mt-0.5">以下紀錄與既有明細「同日期、同帳戶、同金額」，預設為略過；若為同日兩筆不同消費，請勾選後匯入。</p>
+            <h3 class="text-base font-bold text-amber-400">批次處理 ${suspectItems.length} 筆疑似重複明細</h3>
+            <p class="text-[11px] text-slate-400 mt-0.5">同份 CSV 內同日多次消費（如搭兩次捷運）已自動保留；以下為與雲端既有紀錄高度重疊者，預設依系統建議略過。</p>
           </div>
           <button type="button" id="dup-close-x" class="text-slate-400 p-1">✕</button>
         </div>
         <div class="modal-scroll-body space-y-2">
-          <div class="flex items-center justify-between gap-2 pb-1">
-            <span class="text-[11px] font-bold text-slate-300">勾選項目將會「一併匯入」，未勾選則「自動略過」：</span>
-            <div class="flex gap-1.5 shrink-0">
-              <button type="button" id="dup-check-all" class="px-2 py-1 rounded-lg btn-secondary text-[11px] font-bold">全選匯入</button>
-              <button type="button" id="dup-uncheck-all" class="px-2 py-1 rounded-lg btn-secondary text-[11px] font-bold">全部略過</button>
-            </div>
+          <div class="flex flex-wrap items-center gap-1.5 pb-1">
+            <button type="button" id="dup-preset-suggest" class="px-2.5 py-1 rounded-lg btn-primary text-[11px] font-bold">套用系統建議（略過疑似重複）</button>
+            <button type="button" id="dup-check-all" class="px-2.5 py-1 rounded-lg btn-secondary text-[11px] font-bold">全部照常匯入</button>
+            <button type="button" id="dup-uncheck-all" class="px-2.5 py-1 rounded-lg btn-secondary text-[11px] font-bold">全部略過</button>
           </div>
-          ${suspectPairs.map((pair, idx) => {
-            const inc = pair.incoming;
-            const ex = pair.existing;
+          ${suspectItems.map((entry, idx) => {
+            const inc = entry.record || entry.incoming;
             const incMeta = [inc.mainCat, inc.subCat, inc.time, inc.tags, inc.note].filter(Boolean).join(" · ");
-            const exMeta = [ex.mainCat, ex.subCat, ex.time, ex.tags, ex.note].filter(Boolean).join(" · ");
+            const defaultChecked = entry.recommended === "import";
             return `
-              <label class="block p-2.5 rounded-xl border border-amber-500/30 bg-slate-800/50 space-y-1.5 cursor-pointer">
+              <label class="block p-2.5 rounded-xl border border-amber-500/30 bg-slate-800/50 space-y-1 cursor-pointer">
                 <div class="flex items-start justify-between gap-2">
                   <div class="flex items-center gap-2 min-w-0">
-                    <input type="checkbox" class="csv-dup-chk" data-didx="${idx}">
+                    <input type="checkbox" class="csv-dup-chk" data-didx="${idx}" data-rec="${defaultChecked ? "1" : "0"}" ${defaultChecked ? "checked" : ""}>
                     <span class="font-bold text-sm truncate">${escHtml(inc.name || inc.subCat || inc.mainCat || inc.type)}</span>
                   </div>
                   <span class="font-extrabold text-rose-400 shrink-0">${escHtml(inc.currency || "TWD")} ${Math.abs(Number(inc.amount || 0)).toLocaleString()}</span>
                 </div>
-                <div class="pl-5 space-y-1 text-[11px]">
-                  <div class="text-cyan-400">• CSV 匯入：${escHtml(inc.date)} · ${escHtml(inc.account)}${incMeta ? " · " + escHtml(incMeta) : ""}</div>
-                  <div class="text-slate-400">• 雲端既有：${escHtml(ex.date)} · ${escHtml(ex.name || ex.subCat || "")}${exMeta ? " · " + escHtml(exMeta) : ""}</div>
+                <div class="pl-5 space-y-0.5 text-[11px]">
+                  <div class="text-cyan-400">• ${escHtml(inc.date)} · ${escHtml(inc.account)}${incMeta ? " · " + escHtml(incMeta) : ""}</div>
+                  <div class="text-amber-300/90">• 判斷依據：${escHtml(entry.reason || "與雲端既有明細相近")}（建議：${defaultChecked ? "匯入" : "略過"}）</div>
                 </div>
               </label>
             `;
           }).join("")}
         </div>
         <div class="modal-sticky-foot grid grid-cols-2 gap-2">
-          <button type="button" id="dup-cancel-btn" class="py-2.5 rounded-xl btn-secondary font-bold">全部略過並繼續</button>
-          <button type="button" id="dup-confirm-btn" class="py-2.5 rounded-xl btn-primary font-bold">確認套用勾選結果</button>
+          <button type="button" id="dup-cancel-btn" class="py-2.5 rounded-xl btn-secondary font-bold">取消匯入</button>
+          <button type="button" id="dup-confirm-btn" class="py-2.5 rounded-xl btn-primary font-bold">確認並寫入雲端</button>
         </div>
       </div>
     `;
 
     document.body.appendChild(wrap);
+    const onKey = (ev) => { if (ev.key === "Escape") finish(null); };
     const finish = (chosenList) => {
+      window.removeEventListener("keydown", onKey);
       wrap.remove();
       resolve(chosenList);
+    };
+    window.addEventListener("keydown", onKey);
+
+    wrap.querySelector("#dup-preset-suggest").onclick = () => {
+      wrap.querySelectorAll(".csv-dup-chk").forEach(c => { c.checked = c.dataset.rec === "1"; });
     };
     wrap.querySelector("#dup-check-all").onclick = () => {
       wrap.querySelectorAll(".csv-dup-chk").forEach(c => { c.checked = true; });
@@ -317,17 +425,114 @@ function askConfirmSuspectDuplicates(suspectPairs) {
     wrap.querySelector("#dup-uncheck-all").onclick = () => {
       wrap.querySelectorAll(".csv-dup-chk").forEach(c => { c.checked = false; });
     };
-    wrap.querySelector("#dup-close-x").onclick = () => finish([]);
-    wrap.querySelector("#dup-cancel-btn").onclick = () => finish([]);
+    wrap.querySelector("#dup-close-x").onclick = () => finish(null);
+    wrap.querySelector("#dup-cancel-btn").onclick = () => finish(null);
     wrap.querySelector("#dup-confirm-btn").onclick = () => {
       const selected = [];
       wrap.querySelectorAll(".csv-dup-chk:checked").forEach(c => {
         const idx = parseInt(c.dataset.didx, 10);
-        if (suspectPairs[idx]) selected.push(suspectPairs[idx].incoming);
+        const entry = suspectItems[idx];
+        if (entry) selected.push(entry.record || entry.incoming);
       });
       finish(selected);
     };
   });
+}
+
+// 帳務準則 #4：《MOZE CSV vs VALT 即時餘額》逐帳戶對帳表
+function showMozeReconciliationModal(reconData) {
+  let data = reconData;
+  if (!data) {
+    try { data = JSON.parse(localStorage.getItem(LAST_MOZE_RECON_KEY) || "null"); } catch (e) {}
+  }
+  if (!data || !data.accBalances) {
+    return window.showToast("尚未有 MOZE CSV 匯入紀錄可供對帳", true);
+  }
+  const state = window.__FINANCE_APP__?.getState?.();
+  const selEl = document.getElementById("select-month");
+  const mIdx = parseInt(selEl?.value || "0", 10);
+  const mLabel = selEl?.options?.[mIdx]?.text || "";
+  const ymPrefix = monthLabelToYmPrefix(mLabel);
+  const accList = state?.globalData?.assets?.accounts || [];
+  const accCurMap = {};
+  accList.forEach(a => { if (a?.name) accCurMap[a.name] = a.currency || detectAccountCurrency(a.name); });
+  const rates = state?.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+
+  // 計算 VALT 當月即時餘額 = 當月期初快照 + 當月明細淨變動
+  const liveBalances = {};
+  accList.forEach(a => { liveBalances[a.name] = Number(a.values?.[mIdx] || 0); });
+  (state?.personalTx || []).forEach(tx => {
+    const d = normalizeIsoDate(tx.date || "");
+    if (!ymPrefix || !d.startsWith(ymPrefix) || tx.type === "初始金額") return;
+    const deltas = computeSingleTxAccountDeltas(tx, accCurMap, rates);
+    Object.entries(deltas).forEach(([accName, delta]) => {
+      liveBalances[accName] = round2((liveBalances[accName] || 0) + delta);
+    });
+  });
+
+  const rows = buildMozeReconciliationReport(
+    data.accBalances,
+    liveBalances,
+    { ...accCurMap, ...(data.currenciesByAcc || {}) },
+    data.futureByAcc || {}
+  );
+  const mismatchCount = rows.filter(r => !r.ok).length;
+
+  document.getElementById("moze-recon-modal")?.remove();
+  const wrap = document.createElement("div");
+  wrap.id = "moze-recon-modal";
+  wrap.setAttribute("role", "dialog");
+  wrap.setAttribute("aria-modal", "true");
+  wrap.className = "fixed inset-0 bg-black/70 flex items-end sm:items-center justify-center p-0 sm:p-4";
+  wrap.style.zIndex = "88";
+  wrap.innerHTML = `
+    <div class="modal-sheet w-full max-w-xl px-5 max-h-[90vh] text-xs">
+      <div class="flex justify-between items-center border-b">
+        <div>
+          <h3 class="text-base font-bold ${mismatchCount === 0 ? "text-emerald-400" : "text-amber-400"}">MOZE CSV vs VALT 逐帳戶對帳表</h3>
+          <p class="text-[11px] text-slate-400 mt-0.5">
+            核對月份：${escHtml(mLabel || ymPrefix)} · ${mismatchCount === 0 ? "✓ 全部帳戶餘額 NT$ 0 誤差！" : `發現 ${mismatchCount} 個帳戶有差異，紅字標示供排查`}
+            ${data.futureCount ? ` · 已自動區隔 ${data.futureCount} 筆未來分期` : ""}
+          </p>
+        </div>
+        <button type="button" id="recon-close-x" class="text-slate-400 p-1">✕</button>
+      </div>
+      <div class="modal-scroll-body space-y-2">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-[11px]">
+            <thead>
+              <tr class="border-b border-slate-700/70 text-slate-400">
+                <th class="py-1.5 pr-2">帳戶</th>
+                <th class="py-1.5 px-2 text-right">MOZE 基準</th>
+                <th class="py-1.5 px-2 text-right">VALT 即時</th>
+                <th class="py-1.5 pl-2 text-right">差額</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map(r => `
+                <tr class="border-b border-slate-800/60 ${r.ok ? "" : "bg-rose-500/10"}">
+                  <td class="py-1.5 pr-2">
+                    <div class="font-bold text-slate-200">${escHtml(r.account)} <span class="text-[10px] text-slate-400">${escHtml(r.currency)}</span></div>
+                    <div class="text-[10px] ${r.ok ? "text-emerald-400" : "text-rose-300"}">${escHtml(r.note)}</div>
+                  </td>
+                  <td class="py-1.5 px-2 text-right font-mono">${r.mozeBalance.toLocaleString()}</td>
+                  <td class="py-1.5 px-2 text-right font-mono">${r.valtBalance.toLocaleString()}</td>
+                  <td class="py-1.5 pl-2 text-right font-mono font-bold ${r.ok ? "text-emerald-400" : "text-rose-400"}">${r.diff > 0 ? "+" : ""}${r.diff.toLocaleString()}</td>
+                </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-sticky-foot">
+        <button type="button" id="recon-ok-btn" class="w-full py-2.5 rounded-xl btn-primary font-bold">完成檢視</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(wrap);
+  const close = () => wrap.remove();
+  wrap.querySelector("#recon-close-x").onclick = close;
+  wrap.querySelector("#recon-ok-btn").onclick = close;
+  wrap.addEventListener("click", (e) => { if (e.target === wrap) close(); });
 }
 
 async function loadNotifyRules(uid) {
@@ -432,8 +637,8 @@ function renderDraftsModal() {
 }
 
 function getLatestSortedTxForDrafts(state) {
-  const isShared = state.activeBookId && state.activeBookId !== "personal";
-  const raw = Array.isArray(isShared ? state.sharedTx : state.personalTx) ? (isShared ? state.sharedTx : state.personalTx) : [];
+  // 草稿確認固定寫入個人帳本，故連結既有紀錄也僅列出個人帳本明細（避免跨帳本誤連）
+  const raw = Array.isArray(state.personalTx) ? state.personalTx : [];
   return raw.slice().sort((a, b) => {
     const ta = typeof a.ts === "number" ? a.ts : (Date.parse(`${String(a.date || "").replace(/-/g, "/")} ${a.time || "00:00"}`) || 0);
     const tb = typeof b.ts === "number" ? b.ts : (Date.parse(`${String(b.date || "").replace(/-/g, "/")} ${b.time || "00:00"}`) || 0);
@@ -465,7 +670,7 @@ function openDraftEditor(draftId) {
       <div><span class="text-slate-400">帳戶辨識字</span><input type="text" id="ed-acc-match" value="${escHtml(sug.accountMatch)}" class="w-full p-1.5 mt-0.5"></div>
     </div>
     <div class="grid grid-cols-3 gap-2">
-      <div><span class="text-slate-400">金額</span><input type="number" inputmode="decimal" id="ed-amt" value="${draft.parsedAmount || 0}" class="w-full p-1.5 mt-0.5 font-bold"></div>
+      <div><span class="text-slate-400">金額</span><input type="number" inputmode="decimal" min="0.01" step="any" id="ed-amt" value="${draft.parsedAmount || 0}" class="w-full p-1.5 mt-0.5 font-bold"></div>
       <div><span class="text-slate-400">對應帳戶</span><select id="ed-acc" class="w-full p-1.5 mt-0.5">${accs.map(a => `<option value="${escHtml(a)}" ${a === sug.account ? "selected" : ""}>${escHtml(a)}</option>`).join("")}</select></div>
       <div><span class="text-slate-400">名稱</span><input type="text" id="ed-name" value="${escHtml(sug.name)}" class="w-full p-1.5 mt-0.5"></div>
     </div>
@@ -475,7 +680,7 @@ function openDraftEditor(draftId) {
     </div>
     <button id="btn-confirm-draft-tx" class="w-full py-2.5 rounded-xl btn-primary font-bold">確認新增記帳並記憶規則</button>
     <div class="pt-2 border-t space-y-1.5">
-      <div class="text-slate-400">已手動記過？連結既有紀錄消除草稿（最新 ${candidates.length} 筆）：</div>
+      <div class="text-slate-400">已手動記過？連結個人帳本既有紀錄消除草稿（最新 ${candidates.length} 筆）：</div>
       <div class="flex gap-1.5">
         <select id="ed-link-tx" class="flex-1 p-1.5">
           <option value="">選擇既有紀錄...</option>
@@ -507,43 +712,77 @@ function openDraftEditor(draftId) {
     document.getElementById("ed-acc-match").value = sel;
   };
 
+  let draftBusy = false;
   document.getElementById("btn-confirm-draft-tx").onclick = async () => {
-    const uid = auth.currentUser.uid;
+    if (draftBusy) return;
+    const uid = auth.currentUser?.uid;
+    if (!uid) return window.showToast("尚未登入", true);
     const kw = document.getElementById("ed-kw").value.trim();
     const accMatch = document.getElementById("ed-acc-match").value.trim();
     const targetAccount = document.getElementById("ed-acc").value;
     const mainCat = mainSel.value; const subCat = subSel.value;
     const name = document.getElementById("ed-name").value.trim() || kw || subCat;
-    const amount = parseFloat(document.getElementById("ed-amt").value) || 0;
-    const now = new Date();
-    const isoDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const amount = parseFloat(document.getElementById("ed-amt").value);
+    if (isNaN(amount) || amount <= 0) return alert("金額必須大於 0");
+    draftBusy = true;
+    const confirmBtn = document.getElementById("btn-confirm-draft-tx");
+    if (confirmBtn) confirmBtn.disabled = true;
+    try {
+      const now = new Date();
+      const isoDate = fmtLocalIso(now);
+      const txDate = normalizeIsoDate(draft.parsedDate || isoDate);
+      const txTime = draft.parsedTime || `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      const parsedTs = Date.parse(`${txDate.replace(/-/g, "/")} ${txTime}`);
+      const cur = detectAccountCurrency(targetAccount);
+      const txPayload = applyLockedFxToTx({
+        type: "支出", account: targetAccount, currency: cur, amount: round2(amount), fee: 0, discount: 0,
+        mainCat, subCat, name, merchant: kw,
+        date: txDate,
+        time: txTime,
+        ts: !isNaN(parsedTs) ? parsedTs : Date.now(),
+        payerEmail: auth.currentUser?.email || "",
+        payerLabel: auth.currentUser?.email || "",
+        note: "由 iOS 捷徑通知草稿轉入", updatedAt: now.toISOString()
+      }, state.forexRates);
+      const txRef = await addDoc(collection(db, "users", uid, "transactions"), txPayload);
+      sparkQuota.recordWrite(1);
+      const savedRec = { id: txRef.id, ...txPayload };
+      window.__FINANCE_APP__?.upsertLocalTx?.(savedRec, "personal");
 
-    const txPayload = {
-      type: "支出", account: targetAccount, currency: "TWD", amount, fee: 0, discount: 0,
-      mainCat, subCat, name, merchant: kw,
-      date: draft.parsedDate || isoDate,
-      time: draft.parsedTime || "12:00", ts: Date.now(),
-      note: "由 iOS 捷徑通知草稿轉入", updatedAt: now.toISOString()
-    };
-    const txRef = await addDoc(collection(db, "users", uid, "transactions"), txPayload);
-    window.__FINANCE_APP__?.upsertLocalTx?.({ id: txRef.id, ...txPayload }, "personal");
+      const accCurMap = {};
+      (state.globalData?.assets?.accounts || []).forEach(a => { if (a?.name) accCurMap[a.name] = a.currency || detectAccountCurrency(a.name); });
+      const deltas = computeSingleTxAccountDeltas(savedRec, accCurMap, state.forexRates);
+      await window.__FINANCE_APP__?.cascadePastMonthDelta?.(txDate, deltas);
 
-    if (kw || accMatch) {
-      notifyRules = notifyRules.filter(r => !(r.keyword === kw && r.accountMatch === accMatch));
-      notifyRules.unshift({ keyword: kw, accountMatch: accMatch, targetAccount, mainCat, subCat, name });
-      await saveNotifyRules(uid);
+      if (kw || accMatch) {
+        notifyRules = notifyRules.filter(r => !(r.keyword === kw && r.accountMatch === accMatch));
+        notifyRules.unshift({ keyword: kw, accountMatch: accMatch, targetAccount, mainCat, subCat, name });
+        await saveNotifyRules(uid);
+        sparkQuota.recordWrite(1);
+      }
+      await updateDoc(doc(db, "users", uid, "drafts", draft.id), { status: "confirmed", linkedTxId: txRef.id });
+      sparkQuota.recordWrite(1);
+      pendingDrafts = pendingDrafts.filter(x => x.id !== draft.id);
+      renderDraftsModal(); window.showToast("已確認入帳並記憶規則");
+    } finally {
+      draftBusy = false;
+      if (confirmBtn) confirmBtn.disabled = false;
     }
-    await updateDoc(doc(db, "users", uid, "drafts", draft.id), { status: "confirmed", linkedTxId: txRef.id });
-    pendingDrafts = pendingDrafts.filter(x => x.id !== draft.id);
-    renderDraftsModal(); window.showToast("已確認入帳並記憶規則");
   };
 
   document.getElementById("btn-link-draft-tx").onclick = async () => {
+    if (draftBusy) return;
     const linkedId = document.getElementById("ed-link-tx").value;
     if (!linkedId) return alert("請先選擇要連結的既有紀錄");
-    await updateDoc(doc(db, "users", auth.currentUser.uid, "drafts", draft.id), { status: "linked", linkedTxId: linkedId });
-    pendingDrafts = pendingDrafts.filter(x => x.id !== draft.id);
-    renderDraftsModal(); window.showToast("已連結既有紀錄並消除草稿");
+    draftBusy = true;
+    try {
+      await updateDoc(doc(db, "users", auth.currentUser.uid, "drafts", draft.id), { status: "linked", linkedTxId: linkedId });
+      sparkQuota.recordWrite(1);
+      pendingDrafts = pendingDrafts.filter(x => x.id !== draft.id);
+      renderDraftsModal(); window.showToast("已連結既有紀錄並消除草稿");
+    } finally {
+      draftBusy = false;
+    }
   };
 }
 
@@ -608,6 +847,10 @@ function openExportChoice(blob, filename, opt = {}) {
 let parsedCsvRecords = [];
 let parsedCsvMeta = null;
 function bindCsvEvents() {
+  document.getElementById("btn-open-last-recon")?.addEventListener("click", () => {
+    showMozeReconciliationModal(null);
+  });
+
   document.getElementById("btn-export-csv").addEventListener("click", async () => {
     await window.__FINANCE_APP__?.ensureAllTxLoaded?.(false);
     const state = window.__FINANCE_APP__.getState();
@@ -642,33 +885,53 @@ function bindCsvEvents() {
     document.getElementById("csv-progress-wrap")?.classList.add("hidden");
     const buf = await file.arrayBuffer();
     const { text, encoding } = decodeCsvBuffer(buf);
-    const parsed = parseMozeCsv(text);
+    const stNow = window.__FINANCE_APP__?.getState?.();
+    const asOfDate = fmtLocalIso();
+    const parsed = parseMozeCsv(text, { asOfDate, rates: stNow?.forexRates });
     if (parsed.error) return alert(parsed.error);
 
     parsedCsvRecords = parsed.records;
+    // 只配對一次並快取於 parsedCsvMeta.merged，避免匯入時重複執行第二次
     const { merged, pairedCount } = pairMozeTransfers(parsedCsvRecords);
+    const existingAccs = stNow?.globalData?.assets?.accounts || [];
+    const incomingAccNames = Object.keys(parsed.accBalances || {}).filter(n => n && !["股票代號", "股票名", "現值"].includes(n));
+    const accSuggestions = suggestSimilarAccountMatches(incomingAccNames, existingAccs, parsed.currenciesByAcc || {});
+    const similarAccCount = accSuggestions.filter(s => s.suggestedAction === "merge").length;
+
     parsedCsvMeta = {
       encoding,
+      asOfDate,
       accBalances: parsed.accBalances,
       currenciesByAcc: parsed.currenciesByAcc,
+      futureByAcc: parsed.futureByAcc || {},
+      futureCount: parsed.futureCount || 0,
       skippedRows: parsed.skippedRows,
       dateRange: parsed.dateRange,
       pairedCount,
+      merged,
       mergedCount: merged.length
     };
 
     const skippedHtml = parsed.skippedRows.length
       ? `<div class="mt-1 p-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300">略過 ${parsed.skippedRows.length} 列異常資料：${parsed.skippedRows.slice(0, 3).map(s => `第${s.row}列(${escHtml(s.reason)})`).join("、")}${parsed.skippedRows.length > 3 ? "…" : ""}</div>`
       : `<div class="text-[11px] text-emerald-400">✓ 全部資料列均完整解析，無遺漏列</div>`;
+    const futureHtml = parsed.futureCount
+      ? `<div class="text-[11px] text-cyan-300">ℹ 偵測到 ${parsed.futureCount} 筆未來分期／預約交易（>${escHtml(asOfDate)}），已自動區隔不提前扣帳</div>`
+      : "";
+    const simAccHtml = similarAccCount
+      ? `<div class="mt-1 p-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300">⚡ 偵測到 ${similarAccCount} 個與既有帳戶／信用卡疑似相同，按下匯入後將開啟<b>一鍵批次對應視窗</b>（免逐筆手動改名）。</div>`
+      : "";
 
     const rangeTxt = parsed.dateRange ? `${parsed.dateRange.min} ～ ${parsed.dateRange.max}` : "無日期";
     const box = document.getElementById("csv-preview-box");
     box.classList.remove("hidden");
     box.innerHTML = `
       <div class="font-bold">解析完成（${escHtml(encoding)}）：原始 ${parsedCsvRecords.length} 列 → 合併後 ${merged.length} 筆（含配對轉帳 ${pairedCount} 組）</div>
-      <div class="text-[11px] text-slate-400">日期範圍：${escHtml(rangeTxt)} · 涵蓋 ${Object.keys(parsed.accBalances).length} 個帳戶</div>
+      <div class="text-[11px] text-slate-400">日期範圍：${escHtml(rangeTxt)} · 涵蓋 ${incomingAccNames.length} 個帳戶（截至 ${escHtml(asOfDate)}）</div>
       ${skippedHtml}
-      <div class="max-h-28 overflow-y-auto text-xs text-slate-400 space-y-0.5 pt-1">${Object.entries(parsed.accBalances).map(([k, v]) => `<div>• ${escHtml(k)}（${escHtml(parsed.currenciesByAcc[k] || "TWD")}）：累計 <b>${round2(v).toLocaleString()}</b></div>`).join("")}</div>`;
+      ${futureHtml}
+      ${simAccHtml}
+      <div class="max-h-28 overflow-y-auto text-xs text-slate-400 space-y-0.5 pt-1">${Object.entries(parsed.accBalances).map(([k, v]) => `<div>• ${escHtml(k)}（${escHtml(parsed.currenciesByAcc[k] || "TWD")}）：截至今日累計 <b>${round2(v).toLocaleString()}</b>${parsed.futureByAcc?.[k] ? ` <span class="text-cyan-400">（未來分期 ${round2(parsed.futureByAcc[k]).toLocaleString()}）</span>` : ""}</div>`).join("")}</div>`;
     const btn = document.getElementById("btn-run-csv-import");
     btn.disabled = parsedCsvRecords.length === 0;
     btn.textContent = `開始無損匯入 (${merged.length} 筆)`;
@@ -687,13 +950,67 @@ function bindCsvEvents() {
       await setCsvProgress(3, "正在讀取雲端既有紀錄（資料量較大時約需數秒）...");
       await window.__FINANCE_APP__?.ensureAllPersonalTxLoaded?.(false);
       const state = window.__FINANCE_APP__.getState();
-      const accBalances = parsedCsvMeta?.accBalances || JSON.parse(btn.dataset.balances || "{}");
-      const curByAcc = parsedCsvMeta?.currenciesByAcc || {};
+      const rawAccBalances = { ...(parsedCsvMeta?.accBalances || JSON.parse(btn.dataset.balances || "{}")) };
+      const rawCurByAcc = { ...(parsedCsvMeta?.currenciesByAcc || {}) };
+      const rawFutureByAcc = { ...(parsedCsvMeta?.futureByAcc || {}) };
+      const importMode = document.querySelector('input[name="csv-import-mode"]:checked')?.value || "rebuild";
+
+      // 步驟 A：批次相似帳戶／信用卡對應（只要偵測到疑似相同帳戶，或有多筆全新帳戶，提供一頁批次建議選擇）
+      const existingAccs = state.globalData?.assets?.accounts || [];
+      const incomingAccNames = Object.keys(rawAccBalances).filter(n => n && !["股票代號", "股票名", "現值"].includes(n));
+      const accSuggestions = suggestSimilarAccountMatches(incomingAccNames, existingAccs, rawCurByAcc);
+      const hasStrongMatch = accSuggestions.some(s => s.suggestedAction === "merge");
+      let accountMap = {};
+      if (existingAccs.length > 0 && (hasStrongMatch || accSuggestions.length >= 2)) {
+        await setCsvProgress(8, `發現 ${accSuggestions.length} 個新／相似帳戶，等待批次確認...`);
+        const chosenMap = await askBatchAccountMapping(accSuggestions, existingAccs);
+        if (chosenMap === null) {
+          await setCsvProgress(0, "已取消匯入");
+          return window.showToast("已取消 CSV 匯入");
+        }
+        accountMap = chosenMap;
+      }
+
+      const skippedAccSet = new Set();
+      const renameAcc = (name) => {
+        if (!name) return "";
+        const m = accountMap[name];
+        if (!m) return name;
+        if (m.action === "skip") return "__SKIP__";
+        if (m.action === "merge" && m.target) return m.target;
+        return name;
+      };
+      Object.entries(accountMap).forEach(([inc, m]) => { if (m.action === "skip") skippedAccSet.add(inc); });
+
+      // 依批次對應結果重映射 accBalances / curByAcc / futureByAcc / mergedRecords
+      const accBalances = {};
+      const curByAcc = {};
+      const futureByAcc = {};
+      Object.entries(rawAccBalances).forEach(([k, v]) => {
+        const mapped = renameAcc(k);
+        if (!mapped || mapped === "__SKIP__") return;
+        accBalances[mapped] = round2((accBalances[mapped] || 0) + Number(v || 0));
+        if (!curByAcc[mapped]) curByAcc[mapped] = rawCurByAcc[k] || detectAccountCurrency(mapped);
+      });
+      Object.entries(rawFutureByAcc).forEach(([k, v]) => {
+        const mapped = renameAcc(k);
+        if (!mapped || mapped === "__SKIP__") return;
+        futureByAcc[mapped] = round2((futureByAcc[mapped] || 0) + Number(v || 0));
+      });
+
+      const baseMerged = parsedCsvMeta?.merged || pairMozeTransfers(parsedCsvRecords).merged;
+      const mappedMergedRecords = [];
+      for (const r of baseMerged) {
+        const a1 = renameAcc(r.account);
+        const a2 = r.toAccount ? renameAcc(r.toAccount) : "";
+        if (a1 === "__SKIP__" || a2 === "__SKIP__") continue;
+        mappedMergedRecords.push({ ...r, account: a1, toAccount: a2 });
+      }
 
       if (document.getElementById("chk-csv-auto-cat").checked) {
-        await setCsvProgress(10, "正在同步主類別與子類別...");
+        await setCsvProgress(12, "正在同步主類別與子類別...");
         const cats = state.categories;
-        parsedCsvRecords.forEach(r => {
+        mappedMergedRecords.forEach(r => {
           if (r.type === "初始金額" || r.type === "餘額調整") return;
           if (r.mainCat) {
             if (!cats[r.mainCat]) cats[r.mainCat] = [];
@@ -701,69 +1018,38 @@ function bindCsvEvents() {
           }
         });
         await setDoc(doc(db, "users", uid, "settings", "preferences"), { categories: cats }, { merge: true });
+        sparkQuota.recordWrite(1);
       }
 
       let addedCount = 0, skippedCount = 0;
       if (document.getElementById("chk-csv-import-tx").checked) {
-        await setCsvProgress(15, "正在建立智慧重複比對索引...");
-        const exactKeys = new Set();
-        const smartMap = new Map();
-        const dateAmtMap = new Map();
-        const existingList = state.personalTx || [];
-        for (let i = 0; i < existingList.length; i++) {
-          const ex = existingList[i];
-          exactKeys.add(buildTxFingerprint(ex));
-          const sk = buildSmartDupKey(ex);
-          if (!smartMap.has(sk)) smartMap.set(sk, ex);
-          const dak = buildDateAmtKey(ex);
-          if (!dateAmtMap.has(dak)) dateAmtMap.set(dak, ex);
-          if (i % 2500 === 2499) await yieldUI();
-        }
+        await setCsvProgress(16, "正在執行 Multiset 智慧重複比對（保留同日合法多次消費）...");
+        const nowIso = new Date().toISOString();
+        const fxRates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+        const nonInitial = mappedMergedRecords
+          .filter(r => r.type !== "初始金額")
+          .map(r => applyLockedFxToTx({
+            ...r,
+            date: normalizeIsoDate(r.date),
+            importKey: buildTxFingerprint(r),
+            payerEmail: state.currentUser?.email || auth.currentUser?.email || "",
+            payerLabel: state.currentUser?.email || auth.currentUser?.email || "",
+            updatedAt: nowIso
+          }, fxRates));
 
-        // 配對 MOZE CSV 轉出 + 轉入為單筆轉帳（支援跨幣別保留 toAmount/toCurrency）
-        const { merged: mergedCsvRecords } = pairMozeTransfers(parsedCsvRecords);
+        const { clean, exactDups, suspectDups } = classifyCsvDuplicates(nonInitial, state.personalTx || []);
+        const txToWrite = [...clean];
+        skippedCount += exactDups.length;
 
-        const txToWrite = [];
-        const suspectPairs = [];
-        const seenBatchSmart = new Map();
-        const seenBatchDateAmt = new Map();
-
-        for (let i = 0; i < mergedCsvRecords.length; i++) {
-          const r = mergedCsvRecords[i];
-          if (r.type !== "初始金額") {
-            const fp = buildTxFingerprint(r);
-            const sk = buildSmartDupKey(r);
-            const dak = buildDateAmtKey(r);
-            const itemWithMeta = { ...r, date: normalizeIsoDate(r.date), importKey: fp, updatedAt: new Date().toISOString() };
-
-            if (exactKeys.has(fp)) {
-              skippedCount += 1;
-            } else if (smartMap.has(sk)) {
-              suspectPairs.push({ incoming: itemWithMeta, existing: smartMap.get(sk), reason: "同日・同帳戶・同金額" });
-            } else if (seenBatchSmart.has(sk)) {
-              suspectPairs.push({ incoming: itemWithMeta, existing: seenBatchSmart.get(sk), reason: "同份 CSV 內同日・同帳戶・同金額" });
-            } else if (dateAmtMap.has(dak) && (normTypeGroup(r.type) === "轉帳" || normTypeGroup(dateAmtMap.get(dak).type) === "轉帳")) {
-              suspectPairs.push({ incoming: itemWithMeta, existing: dateAmtMap.get(dak), reason: "同日・同金額轉帳紀錄（帳戶名稱可能略有不同）" });
-            } else if (seenBatchDateAmt.has(dak) && (normTypeGroup(r.type) === "轉帳" || normTypeGroup(seenBatchDateAmt.get(dak).type) === "轉帳")) {
-              suspectPairs.push({ incoming: itemWithMeta, existing: seenBatchDateAmt.get(dak), reason: "同份 CSV 內同日・同金額轉帳" });
-            } else {
-              exactKeys.add(fp);
-              seenBatchSmart.set(sk, itemWithMeta);
-              seenBatchDateAmt.set(dak, itemWithMeta);
-              txToWrite.push(itemWithMeta);
-            }
+        if (suspectDups.length > 0) {
+          await setCsvProgress(24, `發現 ${suspectDups.length} 筆疑似重複明細，等待批次確認...`);
+          const userApproved = await askConfirmSuspectDuplicates(suspectDups);
+          if (userApproved === null) {
+            await setCsvProgress(0, "已取消匯入");
+            return window.showToast("已取消 CSV 匯入（尚未寫入任何明細）");
           }
-          if (i % 2500 === 2499) {
-            const scanPct = 15 + ((i + 1) / mergedCsvRecords.length) * 10;
-            await setCsvProgress(scanPct, `正在智慧比對重複紀錄（${i + 1} / ${mergedCsvRecords.length}）...`);
-          }
-        }
-
-        if (suspectPairs.length > 0) {
-          await setCsvProgress(24, `發現 ${suspectPairs.length} 筆疑似重複紀錄，等待確認...`);
-          const userApproved = await askConfirmSuspectDuplicates(suspectPairs);
           userApproved.forEach(item => txToWrite.push(item));
-          skippedCount += (suspectPairs.length - userApproved.length);
+          skippedCount += (suspectDups.length - userApproved.length);
         }
 
         const total = txToWrite.length;
@@ -775,7 +1061,7 @@ function bindCsvEvents() {
             const doneSoFar = Math.min(i + chunk.length, total);
             const pct = 25 + (doneSoFar / total) * 65;
             btn.textContent = `匯入中 (${doneSoFar} / ${total})...`;
-            await setCsvProgress(pct, `正在寫入明細（${doneSoFar} / ${total} 筆，已略過 ${skippedCount} 筆）`);
+            await setCsvProgress(pct, `正在批次寫入明細（${doneSoFar} / ${total} 筆，已略過 ${skippedCount} 筆）`);
             const batch = writeBatch(db);
             const staged = [];
             chunk.forEach(item => {
@@ -783,16 +1069,17 @@ function bindCsvEvents() {
               batch.set(newDocRef, item);
               staged.push({ id: newDocRef.id, ...item });
             });
-            // 先確保雲端提交成功再批次寫入記憶體，徹底避免失敗殘留與 O(N^2) 重繪風暴
             await batch.commit();
+            sparkQuota.recordWrite(chunk.length);
             window.__FINANCE_APP__?.upsertLocalTxBatch?.(staged, "personal", false);
             addedCount += chunk.length;
           }
         }
       }
 
-      if (document.getElementById("chk-csv-recalc-bal").checked && state.globalData?.assets) {
-        await setCsvProgress(95, "正在建立遺失帳戶並精準回推期初快照...");
+      const shouldRecalc = document.getElementById("chk-csv-recalc-bal").checked;
+      if (state.globalData?.assets) {
+        await setCsvProgress(94, shouldRecalc ? "正在建立遺失帳戶並精準回推期初快照..." : "正在建立遺失帳戶（增量模式保留既有快照）...");
         normalizeOverviewArrays(state.globalData);
         const monthsLen = (state.globalData.assets.months || []).length || 1;
         const selEl = document.getElementById("select-month");
@@ -800,6 +1087,7 @@ function bindCsvEvents() {
         const mLabel = selEl?.options?.[mIdx]?.text || "";
         const targetYm = monthLabelToYmPrefix(mLabel);
 
+        let accCreated = 0;
         Object.keys(accBalances).forEach(accName => {
           if (!accName || ["股票代號", "股票名", "現值"].includes(accName)) return;
           const exists = state.globalData.assets.accounts.some(a => a.name === accName);
@@ -810,26 +1098,32 @@ function bindCsvEvents() {
               : (/證券|交割|Firstrade|複委託/i.test(accName) ? "證券"
               : (/房貸|基金|專戶/i.test(accName) ? "專戶"
               : (/現金/.test(accName) ? "現金" : "銀行")))));
-            const cur = curByAcc[accName] || (/日幣|日圓|JPY/i.test(accName) ? "JPY" : (/韓幣|韓元|KRW/i.test(accName) ? "KRW" : (/美金|美元|USD/i.test(accName) ? "USD" : "TWD")));
+            const cur = curByAcc[accName] || detectAccountCurrency(accName);
             state.globalData.assets.accounts.push({
               category: cat,
               name: accName,
               currency: cur,
               values: Array(monthsLen).fill(0)
             });
+            accCreated++;
           }
         });
 
-        // 修正原版雙重計算 Bug：將「總累計餘額」扣掉「當月明細淨變動」，反推出正確的當月期初快照！
-        const freshState = window.__FINANCE_APP__.getState();
-        const preMonthSnaps = computePreMonthSnapshots(accBalances, freshState.personalTx || [], targetYm);
-        state.globalData.assets.accounts.forEach(acc => {
-          if (preMonthSnaps[acc.name] !== undefined) {
-            const cur = acc.currency || "TWD";
-            acc.values[mIdx] = cur === "USD" ? round2(preMonthSnaps[acc.name]) : Math.round(preMonthSnaps[acc.name]);
-          }
-        });
-        await setDoc(doc(db, "users", uid, "overview", "latest"), state.globalData, { merge: true });
+        if (shouldRecalc && importMode === "rebuild") {
+          const freshState = window.__FINANCE_APP__.getState();
+          const accCurMap = {};
+          state.globalData.assets.accounts.forEach(a => { if (a?.name) accCurMap[a.name] = a.currency || detectAccountCurrency(a.name); });
+          const preMonthSnaps = computePreMonthSnapshots(accBalances, freshState.personalTx || [], targetYm, accCurMap, freshState.forexRates);
+          state.globalData.assets.accounts.forEach(acc => {
+            if (preMonthSnaps[acc.name] !== undefined) {
+              const cur = acc.currency || "TWD";
+              acc.values[mIdx] = cur === "USD" ? round2(preMonthSnaps[acc.name]) : Math.round(preMonthSnaps[acc.name]);
+            }
+          });
+        }
+        if (shouldRecalc || accCreated > 0) {
+          await window.__FINANCE_APP__?.saveOverview?.();
+        }
       }
 
       let monthsAdded = 0;
@@ -837,10 +1131,24 @@ function bindCsvEvents() {
         await setCsvProgress(97, "正在依明細日期補齊月份清單...");
         monthsAdded = (await window.__FINANCE_APP__?.syncMonthsWithTransactions?.()) || 0;
       } catch (monthErr) { console.warn("補齊月份失敗", monthErr); }
+
+      const reconSnapshot = {
+        at: new Date().toISOString(),
+        asOfDate: parsedCsvMeta?.asOfDate || fmtLocalIso(),
+        accBalances,
+        currenciesByAcc: curByAcc,
+        futureByAcc,
+        futureCount: parsedCsvMeta?.futureCount || 0
+      };
+      try { localStorage.setItem(LAST_MOZE_RECON_KEY, JSON.stringify(reconSnapshot)); } catch (e) {}
+
       const monthMsg = monthsAdded ? `，並補上 ${monthsAdded} 個月份` : "";
       await setCsvProgress(100, `匯入完成：新增 ${addedCount} 筆，略過重複 ${skippedCount} 筆${monthMsg}`);
       window.__FINANCE_APP__.refreshView();
-      setTimeout(() => document.getElementById("csv-modal").classList.add("hidden"), 600);
+      setTimeout(() => {
+        document.getElementById("csv-modal")?.classList.add("hidden");
+        if (shouldRecalc && importMode === "rebuild") showMozeReconciliationModal(reconSnapshot);
+      }, 450);
       window.showToast(`無損匯入完成：新增 ${addedCount} 筆，略過重複 ${skippedCount} 筆${monthMsg}`);
     } catch (err) {
       await setCsvProgress(0, "匯入發生錯誤：" + (err?.message || err));
@@ -1136,15 +1444,34 @@ async function openPhotoModal() {
   await refreshCount();
 
   m.querySelector("#btn-photo-export").onclick = async () => {
+    const expBtn = m.querySelector("#btn-photo-export");
     const all = await refreshCount();
     if (!all.length) return window.showToast("這台裝置沒有照片可匯出", true);
-    const files = [];
-    for (const [key, blob] of all) files.push({ name: `${key}.jpg`, data: new Uint8Array(await blob.arrayBuffer()) });
-    openExportChoice(buildZip(files), `記帳照片備份_${new Date().toISOString().slice(0, 10)}.zip`, {
-      title: "匯出照片備份",
-      note: `共 ${files.length} 張照片，檔案不含任何記帳文字資料。請妥善保管。`,
-      mime: "application/zip"
-    });
+    expBtn.disabled = true;
+    try {
+      const files = [];
+      for (let i = 0; i < all.length; i++) {
+        const [key, blob] = all[i];
+        if (i % 10 === 0) {
+          expBtn.textContent = `打包照片中 (${i + 1} / ${all.length})…`;
+          await yieldUI();
+        }
+        const ab = await blob.arrayBuffer();
+        files.push({ name: `${key}.jpg`, data: new Uint8Array(ab) });
+      }
+      expBtn.textContent = "正在產生 ZIP 檔案…";
+      await yieldUI();
+      const zipBlob = buildZip(files);
+      files.length = 0;
+      openExportChoice(zipBlob, `記帳照片備份_${fmtLocalIso()}.zip`, {
+        title: "匯出照片備份",
+        note: `共 ${all.length} 張照片，檔案不含任何記帳文字資料（100% 本機打包，不耗用任何雲端流量或費用）。`,
+        mime: "application/zip"
+      });
+    } finally {
+      expBtn.disabled = false;
+      expBtn.textContent = "匯出本機照片（.zip）";
+    }
   };
   m.querySelector("#inp-photo-zip").onchange = async (e) => {
     const f = e.target.files && e.target.files[0];
@@ -1162,6 +1489,7 @@ async function openPhotoModal() {
         const mime = /\.png$/i.test(en.name) ? "image/png" : (/\.webp$/i.test(en.name) ? "image/webp" : "image/jpeg");
         await dbHandle.put(key, new Blob([en.data], { type: mime }));
         n++;
+        if (n % 15 === 0) { msg.textContent = `還原中 (${n})…`; await yieldUI(); }
       }
       if (!n) {
         msg.textContent = "ZIP 內找不到支援的照片檔（.jpg / .jpeg / .png / .webp）";
@@ -1206,11 +1534,14 @@ function parseInvoices(text) {
   if (!lines.length) return [];
   let map = null, start = 0;
   const first = splitRow(lines[0]);
-  if (first.some(c => /日期|時間/.test(c)) && first.some(c => /金額|總計|合計/.test(c))) {
+  if (first.some(c => /日期|時間/.test(c)) && first.some(c => /金額|總計|合計|小計/.test(c))) {
     const idx = (re, ex) => first.findIndex(c => re.test(c) && !(ex && ex.test(c)));
+    const totalCol = idx(/總計|合計|發票金額/, /稅|單價|小計/);
+    const amtCol = totalCol >= 0 ? totalCol : idx(/金額/, /稅|單價|小計/);
     map = {
       date: idx(/日期|消費時間|時間/),
-      amt: idx(/總計|合計|金額/, /稅|單價/),
+      amt: amtCol,
+      hasTotalCol: totalCol >= 0,
       sub: idx(/小計/),
       no: idx(/發票號碼|發票編號/),
       store: idx(/店家|商店|商家|營業人|賣方名稱|賣方/, /統編|統一編號/)
@@ -1218,7 +1549,7 @@ function parseInvoices(text) {
     start = 1;
   }
   const out = [];
-  if (map && map.date >= 0 && map.amt >= 0) {
+  if (map && map.date >= 0 && (map.amt >= 0 || map.sub >= 0)) {
     const groups = new Map();
     for (let i = start; i < lines.length; i++) {
       const cells = splitRow(lines[i]);
@@ -1226,22 +1557,33 @@ function parseInvoices(text) {
       const dm = dc.match(DATE_RE) || dc.match(DATE8_RE);
       const no = map.no >= 0 ? (cells[map.no] || "").replace(/[- ]/g, "").toUpperCase() : "";
       const tm = dc.match(/(\d{1,2}):(\d{2})/);
-      const amtRaw = String(cells[map.amt] || "").replace(/[^\d.\-]/g, "");
+      const amtRaw = map.amt >= 0 ? String(cells[map.amt] || "").replace(/[^\d.\-]/g, "") : "";
       const amt = amtRaw === "" ? NaN : parseFloat(amtRaw);
       const subRaw = map.sub >= 0 ? String(cells[map.sub] || "").replace(/[^\d.\-]/g, "") : "";
       const sub = subRaw === "" ? 0 : (parseFloat(subRaw) || 0);
       const store = map.store >= 0 ? (cells[map.store] || "") : "";
       const key = no || ("row" + i);
       let g = groups.get(key);
-      if (!g) { g = { date: "", time: "", amount: NaN, subSum: 0, no, store: "" }; groups.set(key, g); }
+      if (!g) { g = { date: "", time: "", amount: NaN, amtSum: 0, subSum: 0, lineCount: 0, no, store: "" }; groups.set(key, g); }
       if (!g.time && tm) g.time = `${tm[1].padStart(2, "0")}:${tm[2]}`;
       if (!g.date && dm) g.date = toIso(dm[1], dm[2], dm[3]);
       if (!g.store && store) g.store = store;
-      if (isNaN(g.amount) && !isNaN(amt)) g.amount = amt;
+      if (!isNaN(amt)) {
+        if (isNaN(g.amount)) g.amount = amt;
+        g.amtSum += amt;
+        g.lineCount++;
+      }
       g.subSum += sub;
     }
     groups.forEach(g => {
-      const amount = !isNaN(g.amount) ? g.amount : g.subSum;
+      // 若為財政部多行品項明細表（無「總計」欄且有多筆明細小計/金額），加總所有品項金額
+      let amount = g.amount;
+      if (g.subSum > 0 && (isNaN(amount) || (!map.hasTotalCol && g.lineCount > 1))) {
+        amount = g.subSum;
+      } else if (!map.hasTotalCol && g.lineCount > 1 && g.amtSum > amount) {
+        amount = g.amtSum;
+      }
+      amount = round2(Number(amount));
       if (!g.date || isNaN(amount) || amount <= 0) return;
       out.push({ date: g.date, time: g.time, amount, no: g.no, store: g.store });
     });
@@ -1306,7 +1648,10 @@ function guessInvoiceCategory(inv, categories) {
 function dayDiff(a, b) { return Math.abs(getDayDiffLocal(a, b)); }
 
 function matchInvoices(invoices, txList) {
-  const cand = txList.filter(t => t.type === "支出" || t.type === "應付款項");
+  // 僅限台幣（TWD）支出／應付款項參與台灣電子發票比對，並使用實付淨額（扣除折扣）比對
+  const cand = (txList || []).filter(t =>
+    (t.type === "支出" || t.type === "應付款項") && (!t.currency || t.currency === "TWD")
+  );
   const used = new Set(), matched = [], unmatched = [];
   const rest = [];
 
@@ -1315,7 +1660,7 @@ function matchInvoices(invoices, txList) {
       const boundList = cand.filter(x => x.invoiceNo === inv.no && !used.has(x.id));
       if (boundList.length) {
         boundList.forEach(x => used.add(x.id));
-        const boundSum = boundList.reduce((s, x) => s + Math.abs(Number(x.amount || 0)), 0);
+        const boundSum = boundList.reduce((s, x) => s + getNetTxAmount(x), 0);
         matched.push({ inv, txs: boundList, tx: boundList[0], boundSum, how: boundList.length > 1 ? `已綁定 ${boundList.length} 筆` : "已綁定發票" });
         return;
       }
@@ -1325,11 +1670,11 @@ function matchInvoices(invoices, txList) {
 
   rest.sort((a, b) => a.date.localeCompare(b.date)).forEach(inv => {
     const best = cand.find(t => !used.has(t.id) && !t.invoiceNo
-      && Math.abs(Math.abs(Number(t.amount || 0)) - inv.amount) <= 0.5
-      && dayDiff(String(t.date).replace(/\//g, "-"), inv.date) === 0);
+      && Math.abs(getNetTxAmount(t) - inv.amount) <= 0.5
+      && dayDiff(normalizeIsoDate(t.date), inv.date) === 0);
     if (best) {
       used.add(best.id);
-      matched.push({ inv, txs: [best], tx: best, boundSum: Math.abs(Number(best.amount || 0)), how: "金額＋日期相符" });
+      matched.push({ inv, txs: [best], tx: best, boundSum: getNetTxAmount(best), how: "金額＋日期相符" });
     } else {
       unmatched.push(inv);
     }
@@ -1339,10 +1684,10 @@ function matchInvoices(invoices, txList) {
 
 function findInvoiceCandidates(inv, txList, usedIds) {
   const out = [];
-  txList.forEach(t => {
-    if ((t.type !== "支出" && t.type !== "應付款項") || t.invoiceNo || usedIds.has(t.id)) return;
-    const d = dayDiff(String(t.date).replace(/\//g, "-"), inv.date);
-    const amt = Math.abs(Number(t.amount || 0));
+  (txList || []).forEach(t => {
+    if ((t.type !== "支出" && t.type !== "應付款項") || (t.currency && t.currency !== "TWD") || t.invoiceNo || usedIds.has(t.id)) return;
+    const d = dayDiff(normalizeIsoDate(t.date), inv.date);
+    const amt = getNetTxAmount(t);
     const sameAmt = Math.abs(amt - inv.amount) <= 0.5;
     if (d === 0) out.push({ tx: t, rank: sameAmt ? 0 : 1 + Math.min(Math.abs(amt - inv.amount) / Math.max(inv.amount, 1), 9) });
     else if (d <= 1 && sameAmt) out.push({ tx: t, rank: 20 });
@@ -1587,25 +1932,38 @@ function openInvoiceModal() {
       if (!confirm(`將 ${noCand.length} 筆發票（合計 NT$ ${fmt(total)}）補記為「支出」，帳戶：${acc}。\n分類會依店家自動判斷，補記後可逐筆修改。確定嗎？`)) return;
       bulkBtn.disabled = true;
       let ok = 0, fail = 0;
-      for (const inv of noCand.slice()) {
+      const targetBook = isShared ? state.activeBookId : "personal";
+      const targetCol = isShared
+        ? collection(db, "sharedBooks", state.activeBookId, "transactions")
+        : collection(db, "users", uid, "transactions");
+      const todo = noCand.slice();
+      for (let i = 0; i < todo.length; i += 400) {
+        const chunk = todo.slice(i, i + 400);
         try {
-          const timeStr = inv.time || "12:00";
-          const ts = Date.parse(`${inv.date.replace(/-/g, "/")} ${timeStr}`);
-          const cat = guessInvoiceCategory(inv, state.categories);
-          const payload = {
-            type: "支出", account: acc, toAccount: "", currency: "TWD", amount: inv.amount, fee: 0, discount: 0,
-            mainCat: cat.mainCat, subCat: cat.subCat, name: inv.store || "發票", merchant: inv.store || "",
-            date: inv.date, time: timeStr, ts: isNaN(ts) ? Date.now() : ts, project: "", tags: "",
-            payerEmail: auth.currentUser?.email || "", payerLabel: auth.currentUser?.email || "",
-            hasPhoto: false, invoiceNo: inv.no || "", updatedAt: new Date().toISOString()
-          };
-          const ref = isShared
-            ? await addDoc(collection(db, "sharedBooks", state.activeBookId, "transactions"), payload)
-            : await addDoc(collection(db, "users", uid, "transactions"), payload);
-          window.__FINANCE_APP__?.upsertLocalTx?.({ id: ref.id, ...payload }, isShared ? state.activeBookId : "personal");
-          ok++;
-        } catch (err) { fail++; }
+          const batch = writeBatch(db);
+          const staged = [];
+          chunk.forEach(inv => {
+            const timeStr = inv.time || "12:00";
+            const ts = Date.parse(`${inv.date.replace(/-/g, "/")} ${timeStr}`);
+            const cat = guessInvoiceCategory(inv, state.categories);
+            const payload = applyLockedFxToTx({
+              type: "支出", account: acc, toAccount: "", currency: "TWD", amount: inv.amount, fee: 0, discount: 0,
+              mainCat: cat.mainCat, subCat: cat.subCat, name: inv.store || "發票", merchant: inv.store || "",
+              date: normalizeIsoDate(inv.date), time: timeStr, ts: isNaN(ts) ? Date.now() : ts, project: "", tags: "",
+              payerEmail: auth.currentUser?.email || "", payerLabel: auth.currentUser?.email || "",
+              hasPhoto: false, invoiceNo: inv.no || "", updatedAt: new Date().toISOString()
+            }, state.forexRates);
+            const ref = doc(targetCol);
+            batch.set(ref, payload);
+            staged.push({ id: ref.id, ...payload });
+          });
+          await batch.commit();
+          sparkQuota.recordWrite(chunk.length);
+          window.__FINANCE_APP__?.upsertLocalTxBatch?.(staged, targetBook, false);
+          ok += chunk.length;
+        } catch (err) { fail += chunk.length; }
       }
+      window.__FINANCE_APP__?.refreshView?.();
       window.showToast(fail ? `已補記 ${ok} 筆，${fail} 筆失敗` : `已補記 ${ok} 筆`, !!fail);
       runComparison();
     };
@@ -1618,22 +1976,29 @@ function openInvoiceModal() {
     if (bindAll) bindAll.onclick = async () => {
       const uid = auth.currentUser?.uid;
       if (!uid) return;
-      let n = 0;
+      const updates = [];
       for (const x of matched) {
         if (!x.inv.no) continue;
         for (const t of x.txs) {
           if (t.invoiceNo === x.inv.no) continue;
-          try {
-            const ref = isShared ? doc(db, "sharedBooks", state.activeBookId, "transactions", t.id) : doc(db, "users", uid, "transactions", t.id);
-            await updateDoc(ref, { invoiceNo: x.inv.no });
-            t.invoiceNo = x.inv.no;
-            n++;
-          } catch (err) {}
+          updates.push({ tx: t, invNo: x.inv.no });
         }
-        x.how = x.txs.length > 1 ? `已綁定 ${x.txs.length} 筆` : "已綁定發票";
+      }
+      let n = 0;
+      for (let i = 0; i < updates.length; i += 400) {
+        const chunk = updates.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach(({ tx, invNo }) => {
+          const ref = isShared ? doc(db, "sharedBooks", state.activeBookId, "transactions", tx.id) : doc(db, "users", uid, "transactions", tx.id);
+          batch.update(ref, { invoiceNo: invNo });
+          tx.invoiceNo = invNo;
+        });
+        await batch.commit();
+        sparkQuota.recordWrite(chunk.length);
+        n += chunk.length;
       }
       window.__FINANCE_APP__?.refreshView?.();
-      window.showToast(`已綁定 ${n} 筆發票號碼`);
+      window.showToast(`已批次綁定 ${n} 筆發票號碼`);
       runComparison();
     };
   };
@@ -1670,7 +2035,7 @@ async function openHealthCheckModal() {
     m.innerHTML = `
       <div class="modal-sheet w-full max-w-lg px-5 max-h-[90vh]">
         <div class="flex justify-between items-center border-b">
-          <h3 class="text-base font-bold text-emerald-400">資料完整性健檢與無痛轉移診斷</h3>
+          <h3 class="text-base font-bold text-emerald-400">資料完整性健檢與免費額度診斷</h3>
           <button type="button" id="hc-close" aria-label="關閉視窗" class="text-slate-400 p-1">✕</button>
         </div>
         <div id="hc-body" class="modal-scroll-body space-y-3 text-xs">
@@ -1683,7 +2048,7 @@ async function openHealthCheckModal() {
   }
   m.classList.remove("hidden");
   const body = m.querySelector("#hc-body");
-  body.innerHTML = `<div class="text-slate-400 text-center py-6">正在讀取全部個人明細並進行 5 項完整性診斷...</div>`;
+  body.innerHTML = `<div class="text-slate-400 text-center py-6">正在讀取全部個人明細並進行完整性與免費額度診斷...</div>`;
 
   const uid = auth.currentUser?.uid;
   if (!uid) {
@@ -1724,19 +2089,19 @@ async function openHealthCheckModal() {
     // 3. 檢查舊版外洩的 _book 欄位
     const leakedBookTxs = txs.filter(t => Object.prototype.hasOwnProperty.call(t, "_book"));
 
-    // 4. 檢查孤兒帳戶（交易引用但總覽中沒有）
+    // 4. 檢查孤兒帳戶（修正：新用戶尚無任何帳戶時，不將快速記帳預設「現金」誤報為異常）
     const orphanCounts = new Map();
     txs.forEach(t => {
       [t.account, t.toAccount].forEach(n => {
         const s = String(n || "").trim();
-        if (s && !accNames.has(s) && !(state.hiddenAccounts || []).includes(s)) {
-          orphanCounts.set(s, (orphanCounts.get(s) || 0) + 1);
-        }
+        if (!s || accNames.has(s) || (state.hiddenAccounts || []).includes(s)) return;
+        if (accounts.length === 0 && s === "現金") return;
+        orphanCounts.set(s, (orphanCounts.get(s) || 0) + 1);
       });
     });
     const orphanList = Array.from(orphanCounts.entries()).sort((a, b) => b[1] - a[1]);
 
-    // 5. 檢查跨幣別／疑似重複筆數
+    // 5. 檢查潛在重複筆數
     const dupMap = new Map();
     let suspectDupCount = 0;
     txs.forEach(t => {
@@ -1745,12 +2110,41 @@ async function openHealthCheckModal() {
       else dupMap.set(key, 1);
     });
 
+    // 6. Firebase Spark 免費方案即時額度統計
+    const qStats = sparkQuota.getStats();
+    let hasLastRecon = false;
+    try { hasLastRecon = !!localStorage.getItem(LAST_MOZE_RECON_KEY); } catch (e) {}
+
     const totalIssues = (badDateTxs.length ? 1 : 0) + (driftItems.length ? 1 : 0) + (leakedBookTxs.length ? 1 : 0) + (orphanList.length ? 1 : 0);
 
     body.innerHTML = `
       <div class="p-3 rounded-2xl ${totalIssues === 0 ? "bg-emerald-500/10 border border-emerald-500/30" : "bg-amber-500/10 border border-amber-500/30"} space-y-1">
         <div class="font-bold text-sm ${totalIssues === 0 ? "text-emerald-400" : "text-amber-400"}">${totalIssues === 0 ? "✓ 雲端帳務結構完整健康" : `偵測到 ${totalIssues} 項可自動修復的相容性問題`}</div>
         <div class="text-[11px] text-slate-300">已掃描 ${txs.length.toLocaleString()} 筆個人明細、${accounts.length} 個帳戶、${months.length} 個月份、${(state.subscriptions || []).length} 項訂閱、${(state.loans || []).length} 筆貸款。</div>
+      </div>
+
+      <div class="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/30 space-y-1.5">
+        <div class="flex justify-between items-center">
+          <span class="font-bold text-cyan-300">Firebase Spark 免費方案額度狀態（本次工作階段）</span>
+          <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">100% 免費架構</span>
+        </div>
+        <div class="grid grid-cols-3 gap-1.5 text-[11px] pt-0.5">
+          <div class="p-2 rounded-xl bg-slate-900/50">
+            <div class="text-slate-400">讀取（上限 5萬/日）</div>
+            <div class="font-extrabold text-slate-100 mt-0.5">${qStats.reads.toLocaleString()} <span class="text-[10px] text-emerald-400">(${qStats.readPct}%)</span></div>
+          </div>
+          <div class="p-2 rounded-xl bg-slate-900/50">
+            <div class="text-slate-400">寫入（上限 2萬/日）</div>
+            <div class="font-extrabold text-slate-100 mt-0.5">${qStats.writes.toLocaleString()} <span class="text-[10px] text-emerald-400">(${qStats.writePct}%)</span></div>
+          </div>
+          <div class="p-2 rounded-xl bg-slate-900/50">
+            <div class="text-slate-400">刪除（上限 2萬/日）</div>
+            <div class="font-extrabold text-slate-100 mt-0.5">${qStats.deletes.toLocaleString()} <span class="text-[10px] text-emerald-400">(${qStats.deletePct}%)</span></div>
+          </div>
+        </div>
+        <div class="text-[10px] text-slate-300 leading-relaxed">
+          ✓ 採用單月區間查詢、多帳本記憶體快取與 400 筆批次寫入；照片／類別圖示／頭像全存本機 IndexedDB，零 Cloud Functions 與 Cloud Storage 費用。
+        </div>
       </div>
 
       <div class="p-3 rounded-xl bg-slate-800/40 border space-y-1.5">
@@ -1794,15 +2188,17 @@ async function openHealthCheckModal() {
           <span class="font-bold">5. 潛在重複明細快篩</span>
           <span class="${suspectDupCount ? "text-cyan-400 font-bold" : "text-emerald-400 font-bold"}">${suspectDupCount ? `發現 ${suspectDupCount} 筆相似紀錄` : "無明顯重複"}</span>
         </div>
-        <div class="text-[11px] text-slate-400">若從 MOZE 多次匯入，可至「明細頁 → 檢查重複」逐一核對清理。</div>
+        <div class="text-[11px] text-slate-400">若從 MOZE 多次匯入，可至「明細頁 → 檢查重複」批次清理；若帳戶重複可至「更多 → 合併重複帳戶」使用系統一鍵批次建議。</div>
       </div>
 
-      <div class="pt-1 flex gap-2">
-        <button type="button" id="hc-export-json" class="flex-1 py-2.5 rounded-xl btn-secondary font-bold">先匯出 v2 完整 JSON 備份</button>
+      <div class="pt-1 flex flex-wrap gap-2">
+        ${hasLastRecon ? `<button type="button" id="hc-open-recon" class="flex-1 py-2.5 rounded-xl btn-primary font-bold">檢視 MOZE 對帳表</button>` : ""}
+        <button type="button" id="hc-export-json" class="flex-1 py-2.5 rounded-xl btn-secondary font-bold">匯出 v2 完整 JSON</button>
         <button type="button" id="hc-rescan" class="px-4 py-2.5 rounded-xl btn-secondary font-bold">重新掃描</button>
       </div>
     `;
 
+    body.querySelector("#hc-open-recon")?.addEventListener("click", () => showMozeReconciliationModal(null));
     body.querySelector("#hc-export-json")?.addEventListener("click", () => {
       document.getElementById("btn-export-full-json")?.click();
     });
@@ -1811,13 +2207,15 @@ async function openHealthCheckModal() {
     body.querySelector("#hc-fix-dates")?.addEventListener("click", async (ev) => {
       const b = ev.currentTarget; b.disabled = true; b.textContent = "修正中...";
       for (let i = 0; i < badDateTxs.length; i += 400) {
+        const chunk = badDateTxs.slice(i, i + 400);
         const batch = writeBatch(db);
-        badDateTxs.slice(i, i + 400).forEach(t => {
+        chunk.forEach(t => {
           const norm = normalizeIsoDate(t.date);
           batch.update(doc(db, "users", uid, "transactions", t.id), { date: norm });
           t.date = norm;
         });
         await batch.commit();
+        sparkQuota.recordWrite(chunk.length);
       }
       window.__FINANCE_APP__?.refreshView?.();
       window.showToast(`已標準化 ${badDateTxs.length} 筆明細日期`);
@@ -1836,12 +2234,14 @@ async function openHealthCheckModal() {
     body.querySelector("#hc-fix-book")?.addEventListener("click", async (ev) => {
       const b = ev.currentTarget; b.disabled = true; b.textContent = "清理中...";
       for (let i = 0; i < leakedBookTxs.length; i += 400) {
+        const chunk = leakedBookTxs.slice(i, i + 400);
         const batch = writeBatch(db);
-        leakedBookTxs.slice(i, i + 400).forEach(t => {
+        chunk.forEach(t => {
           batch.update(doc(db, "users", uid, "transactions", t.id), { _book: deleteField() });
           delete t._book;
         });
         await batch.commit();
+        sparkQuota.recordWrite(chunk.length);
       }
       window.showToast(`已清理 ${leakedBookTxs.length} 筆異常欄位`);
       openHealthCheckModal();
@@ -1858,7 +2258,7 @@ async function openHealthCheckModal() {
           : (/LINE\s?PAY|街口|全支付|支付/i.test(accName) ? "電子支付"
           : (/證券|交割/i.test(accName) ? "證券"
           : (/現金/.test(accName) ? "現金" : "銀行"))));
-        const cur = /日幣|日圓|JPY/i.test(accName) ? "JPY" : (/韓幣|韓元|KRW/i.test(accName) ? "KRW" : (/美金|美元|USD/i.test(accName) ? "USD" : "TWD"));
+        const cur = detectAccountCurrency(accName);
         gd.assets.accounts.push({ category: cat, name: accName, currency: cur, values: Array(len).fill(0) });
       });
       await window.__FINANCE_APP__?.saveOverview?.();

@@ -123,8 +123,20 @@
       }, 9000);
     })();
   </script>
+  <script>
+    (function () {
+      function getMode() { try { return localStorage.getItem('uiLayoutMode') || 'auto'; } catch (e) { return 'auto'; } }
+      function computeDevice() {
+        var m = getMode();
+        if (m === 'desktop' || m === 'mobile') return m;
+        return window.innerWidth >= 1024 ? 'desktop' : 'mobile';
+      }
+      document.documentElement.setAttribute('data-device', computeDevice());
+      document.documentElement.setAttribute('data-layout-pref', getMode());
+    })();
+  </script>
   <script src="themes.js?v=1"></script>
-  <script src="layout.js?v=1" defer></script>
+  <script src="layout.js?v=3" defer></script>
   <script src="push-config.js?v=1"></script>
   <link rel="stylesheet" href="tailwind.css?v=1">
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" defer></script>
@@ -363,6 +375,7 @@
   </style>
   <link rel="stylesheet" href="modern-theme.css?v=25">
   <link rel="stylesheet" href="themes.css?v=3">
+  <link rel="stylesheet" href="responsive-shell.css?v=2">
 </head>
 <body class="min-h-screen flex flex-col justify-between">
 
@@ -485,8 +498,89 @@
   <!-- 2. 主應用程式介面 -->
   <div id="app" class="hidden flex-1 flex flex-col max-w-md mx-auto w-full">
 
+    <!-- 電腦版左側固定側邊欄（手機版自動隱藏） -->
+    <nav id="desktop-sidebar" aria-label="電腦版主導覽">
+      <div class="desk-brand">
+        <img src="icon-192x192.png" alt="VALT" class="desk-brand-logo">
+        <div class="min-w-0">
+          <div class="desk-brand-title">VALT</div>
+          <div class="desk-brand-sub">財務與記帳工作台</div>
+        </div>
+      </div>
+
+      <button type="button" id="btn-desk-book" class="desk-sidebar-book" title="切換帳本">
+        <i data-lucide="book-open" class="w-4 h-4 text-cyan-400 shrink-0"></i>
+        <span id="desk-sidebar-book-name" class="truncate flex-1">個人帳本</span>
+        <i data-lucide="chevrons-up-down" class="w-3.5 h-3.5 opacity-60 shrink-0"></i>
+      </button>
+
+      <button type="button" id="btn-desk-quick-add" class="desk-quick-add-btn btn-primary" title="新增記帳（快捷鍵 N）">
+        <span class="flex items-center gap-2"><i data-lucide="plus-circle" class="w-4 h-4"></i><span>新增記帳</span></span>
+        <kbd class="desk-kbd">N</kbd>
+      </button>
+
+      <div class="desk-nav-group">
+        <div class="desk-nav-label">工作區</div>
+        <button type="button" class="tabbar-item desk-nav-item active" data-tab="tab-ledger">
+          <i data-lucide="receipt-text"></i>
+          <span>明細與日曆</span>
+          <kbd class="desk-kbd">1</kbd>
+        </button>
+        <button type="button" class="tabbar-item desk-nav-item" data-tab="tab-stats">
+          <i data-lucide="pie-chart"></i>
+          <span>收支與統計</span>
+          <kbd class="desk-kbd">2</kbd>
+        </button>
+        <button type="button" class="tabbar-item desk-nav-item" data-tab="tab-assets">
+          <i data-lucide="layers"></i>
+          <span>資產與投資</span>
+          <kbd class="desk-kbd">3</kbd>
+        </button>
+        <button type="button" class="tabbar-item desk-nav-item" data-tab="tab-more">
+          <i data-lucide="sliders-horizontal"></i>
+          <span>工具與設定</span>
+          <span id="desk-draft-badge" class="desk-pill-badge hidden">0</span>
+          <kbd class="desk-kbd">4</kbd>
+        </button>
+      </div>
+
+      <div class="desk-nav-group">
+        <div class="desk-nav-label">快速工具</div>
+        <button type="button" id="btn-desk-projects" class="desk-util-btn">
+          <i data-lucide="folder-kanban"></i>
+          <span>專案預算</span>
+        </button>
+        <button type="button" id="btn-desk-notif" class="desk-util-btn">
+          <i data-lucide="bell"></i>
+          <span>通知中心</span>
+          <span id="desk-notif-badge" class="desk-pill-badge hidden">0</span>
+        </button>
+        <button type="button" id="btn-desk-health" class="desk-util-btn">
+          <i data-lucide="shield-alert"></i>
+          <span>資料健檢</span>
+        </button>
+      </div>
+
+      <div class="desk-sidebar-footer">
+        <div>
+          <div class="desk-nav-label" style="padding-left:2px">介面模式</div>
+          <div class="desk-mode-seg" id="desk-layout-seg" role="group" aria-label="切換介面模式">
+            <button type="button" data-lmode="auto">自動</button>
+            <button type="button" data-lmode="desktop">電腦</button>
+            <button type="button" data-lmode="mobile">手機</button>
+          </div>
+        </div>
+        <div class="desk-shortcuts-hint">快捷鍵：<b>N</b> 記帳 · <b>/</b> 搜尋 · <b>[ ]</b> 切月 · <b>Esc</b> 關閉</div>
+      </div>
+    </nav>
+
     <header class="sticky top-0 w-full z-40 px-2.5 pb-1.5 safe-top-header space-y-1.5">
-      <div class="flex items-center justify-between gap-1.5">
+      <div class="flex items-center justify-between gap-2">
+        <div id="desk-page-title-wrap" class="desk-only">
+          <h2 id="desk-page-title">明細與日曆</h2>
+          <span id="desk-page-sub">收支明細與每日花費</span>
+        </div>
+
         <div class="flex items-center gap-1">
           <button id="btn-prev-month" aria-label="上一個月" class="w-8 h-8 rounded-lg btn-secondary flex items-center justify-center">
             <i data-lucide="chevron-left" class="w-4 h-4"></i>
@@ -512,15 +606,15 @@
       </div>
 
       <div id="sticky-month-summary" class="glass-card px-3 py-2 flex items-center justify-between gap-2">
-        <div class="min-w-0">
-          <div class="text-[11px] text-slate-400 font-semibold leading-none">本月總支出</div>
+        <div class="min-w-0 kpi-card kpi-expense">
+          <div class="text-[11px] text-slate-400 font-semibold leading-none kpi-lbl">本月總支出</div>
           <div class="text-xl font-extrabold tracking-tight mt-0.5 text-rose-400 leading-tight" id="txt-month-expense">
             <div class="skeleton-line w-28 mt-1"></div>
           </div>
         </div>
-        <div class="text-right text-xs leading-snug shrink-0">
-          <div class="text-slate-400">收入 <span class="font-bold text-emerald-400" id="txt-month-income">NT$ 0</span></div>
-          <div class="text-slate-400">結餘 <span class="font-bold" id="txt-month-net">NT$ 0</span></div>
+        <div class="kpi-side-wrap text-right text-xs leading-snug shrink-0">
+          <div class="kpi-card kpi-income text-slate-400"><span class="kpi-lbl">收入</span> <span class="font-bold text-emerald-400" id="txt-month-income">NT$ 0</span></div>
+          <div class="kpi-card kpi-net text-slate-400"><span class="kpi-lbl">結餘</span> <span class="font-bold" id="txt-month-net">NT$ 0</span></div>
         </div>
       </div>
     </header>
@@ -548,96 +642,100 @@
           <span class="text-xs text-indigo-400 font-semibold">共同帳本</span>
         </div>
 
-        <div id="home-cards" class="home-cards" aria-label="專案預算、週期事件、分期事件">
-          <div id="project-budget-card" class="hidden">
-            <button type="button" id="btn-toggle-projects" class="home-card">
-              <span class="home-card-head">
-                <i data-lucide="folder-kanban" class="w-3.5 h-3.5"></i>
-                <span>專案預算</span>
-                <span id="txt-project-count" class="home-card-count">(0)</span>
-              </span>
-              <span id="txt-project-main" class="home-card-main">—</span>
-              <span class="home-card-bar"><span id="bar-project" class="home-card-fill"></span></span>
-              <span id="txt-project-warn" class="home-card-note" style="color:var(--amber)"></span>
-              <span id="txt-project-toggle-label" class="hidden"></span>
-            </button>
-          </div>
-          <div id="home-sub-wrap">
-            <button type="button" id="btn-home-sub" class="home-card">
-              <span class="home-card-head">
-                <i data-lucide="repeat" class="w-3.5 h-3.5"></i>
-                <span>週期事件</span>
-                <span id="home-sub-count" class="home-card-count">(0)</span>
-              </span>
-              <span id="home-sub-main" class="home-card-main">＋ 新增訂閱</span>
-              <span id="home-sub-note" class="home-card-note">訂閱與固定扣款</span>
-            </button>
-          </div>
-          <div id="home-loan-wrap">
-            <button type="button" id="btn-home-loan" class="home-card">
-              <span class="home-card-head">
-                <i data-lucide="landmark" class="w-3.5 h-3.5"></i>
-                <span>分期事件</span>
-                <span id="home-loan-count" class="home-card-count">(0)</span>
-              </span>
-              <span id="home-loan-main" class="home-card-main">＋ 新增貸款</span>
-              <span class="home-card-bar"><span id="home-loan-bar" class="home-card-fill"></span></span>
-              <span id="home-loan-note" class="home-card-note">房貸、車貸等分期</span>
-            </button>
-          </div>
-        </div>
-
-        <div id="moze-calendar-card" class="glass-card p-2.5 space-y-1.5">
-          <div class="flex items-center justify-between gap-1.5 pb-1.5 border-b">
-            <button type="button" id="btn-toggle-calendar" class="flex items-center gap-1.5 text-xs font-extrabold text-cyan-400 py-0.5">
-              <i data-lucide="calendar" class="w-4 h-4"></i>
-              <span id="txt-selected-day-title"></span>
-              <i id="ico-cal-chevron" data-lucide="chevron-down" class="w-3.5 h-3.5"></i>
-            </button>
-            <div class="flex items-center gap-1">
-              <button type="button" id="btn-jump-today" class="px-2 py-1 rounded-lg btn-secondary text-[11px] font-bold">今天</button>
-              <button type="button" id="btn-mode-day" class="px-2 py-1 rounded-lg btn-primary text-[11px] font-bold">單日</button>
-              <button type="button" id="btn-mode-month" class="px-2 py-1 rounded-lg btn-secondary text-[11px] font-bold">整月</button>
+        <div id="ledger-left-pane">
+          <div id="home-cards" class="home-cards" aria-label="專案預算、週期事件、分期事件">
+            <div id="project-budget-card" class="hidden">
+              <button type="button" id="btn-toggle-projects" class="home-card">
+                <span class="home-card-head">
+                  <i data-lucide="folder-kanban" class="w-3.5 h-3.5"></i>
+                  <span>專案預算</span>
+                  <span id="txt-project-count" class="home-card-count">(0)</span>
+                </span>
+                <span id="txt-project-main" class="home-card-main">—</span>
+                <span class="home-card-bar"><span id="bar-project" class="home-card-fill"></span></span>
+                <span id="txt-project-warn" class="home-card-note" style="color:var(--amber)"></span>
+                <span id="txt-project-toggle-label" class="hidden"></span>
+              </button>
+            </div>
+            <div id="home-sub-wrap">
+              <button type="button" id="btn-home-sub" class="home-card">
+                <span class="home-card-head">
+                  <i data-lucide="repeat" class="w-3.5 h-3.5"></i>
+                  <span>週期事件</span>
+                  <span id="home-sub-count" class="home-card-count">(0)</span>
+                </span>
+                <span id="home-sub-main" class="home-card-main">＋ 新增訂閱</span>
+                <span id="home-sub-note" class="home-card-note">訂閱與固定扣款</span>
+              </button>
+            </div>
+            <div id="home-loan-wrap">
+              <button type="button" id="btn-home-loan" class="home-card">
+                <span class="home-card-head">
+                  <i data-lucide="landmark" class="w-3.5 h-3.5"></i>
+                  <span>分期事件</span>
+                  <span id="home-loan-count" class="home-card-count">(0)</span>
+                </span>
+                <span id="home-loan-main" class="home-card-main">＋ 新增貸款</span>
+                <span class="home-card-bar"><span id="home-loan-bar" class="home-card-fill"></span></span>
+                <span id="home-loan-note" class="home-card-note">房貸、車貸等分期</span>
+              </button>
             </div>
           </div>
 
-          <div class="cal-week-header grid grid-cols-7 text-center text-[11px] font-bold text-slate-400 pt-0.5">
-            <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+          <div id="moze-calendar-card" class="glass-card p-2.5 space-y-1.5">
+            <div class="flex items-center justify-between gap-1.5 pb-1.5 border-b">
+              <button type="button" id="btn-toggle-calendar" class="flex items-center gap-1.5 text-xs font-extrabold text-cyan-400 py-0.5">
+                <i data-lucide="calendar" class="w-4 h-4"></i>
+                <span id="txt-selected-day-title"></span>
+                <i id="ico-cal-chevron" data-lucide="chevron-down" class="w-3.5 h-3.5"></i>
+              </button>
+              <div class="flex items-center gap-1">
+                <button type="button" id="btn-jump-today" class="px-2 py-1 rounded-lg btn-secondary text-[11px] font-bold">今天</button>
+                <button type="button" id="btn-mode-day" class="px-2 py-1 rounded-lg btn-primary text-[11px] font-bold">單日</button>
+                <button type="button" id="btn-mode-month" class="px-2 py-1 rounded-lg btn-secondary text-[11px] font-bold">整月</button>
+              </div>
+            </div>
+
+            <div class="cal-week-header grid grid-cols-7 text-center text-[11px] font-bold text-slate-400 pt-0.5">
+              <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+            </div>
+            <div id="moze-calendar-grid" class="grid grid-cols-7 gap-y-1 text-center text-xs"></div>
+            <button type="button" id="cal-drag-handle" class="cal-handle" aria-label="下拉展開整月、上滑收合為一週"><span></span></button>
           </div>
-          <div id="moze-calendar-grid" class="grid grid-cols-7 gap-y-1 text-center text-xs"></div>
-          <button type="button" id="cal-drag-handle" class="cal-handle" aria-label="下拉展開整月、上滑收合為一週"><span></span></button>
         </div>
 
-        <div class="glass-card p-2 space-y-1.5">
-          <div id="tx-search-wrap" class="hidden relative pb-1.5 border-b">
-            <input type="search" id="inp-tx-search" class="w-full pl-8 pr-2.5 py-1.5" placeholder="搜尋名稱、類別、商家或備註...">
-            <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-2.5 top-[42%] -translate-y-1/2 pointer-events-none"></i>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <div id="tx-type-chips" class="flex items-center gap-1.5 overflow-x-auto text-xs flex-1 min-w-0">
-              <button data-ftype="ALL" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-primary font-bold">全部</button>
-              <button data-ftype="支出" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-secondary font-semibold">支出</button>
-              <button data-ftype="收入" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-secondary font-semibold">收入</button>
-              <button data-ftype="轉帳" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-secondary font-semibold">轉帳</button>
-              <button data-ftype="退款" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-secondary font-semibold">退款</button>
+        <div id="ledger-right-pane">
+          <div id="ledger-filter-card" class="glass-card p-2 space-y-1.5">
+            <div id="tx-search-wrap" class="hidden relative pb-1.5 border-b">
+              <input type="search" id="inp-tx-search" class="w-full pl-8 pr-2.5 py-1.5" placeholder="搜尋名稱、類別、商家或備註...">
+              <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-2.5 top-[42%] -translate-y-1/2 pointer-events-none"></i>
             </div>
-            <button type="button" id="btn-toggle-search" aria-label="搜尋" class="shrink-0 p-1.5 rounded-lg btn-secondary"><i data-lucide="search" class="w-4 h-4"></i></button>
+            <div id="ledger-filter-row" class="flex items-center gap-1.5">
+              <div id="tx-type-chips" class="flex items-center gap-1.5 overflow-x-auto text-xs flex-1 min-w-0">
+                <button data-ftype="ALL" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-primary font-bold">全部</button>
+                <button data-ftype="支出" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-secondary font-semibold">支出</button>
+                <button data-ftype="收入" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-secondary font-semibold">收入</button>
+                <button data-ftype="轉帳" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-secondary font-semibold">轉帳</button>
+                <button data-ftype="退款" class="ftype-chip shrink-0 px-2.5 py-1 rounded-full btn-secondary font-semibold">退款</button>
+              </div>
+              <button type="button" id="btn-toggle-search" aria-label="搜尋" class="shrink-0 p-1.5 rounded-lg btn-secondary"><i data-lucide="search" class="w-4 h-4"></i></button>
+            </div>
           </div>
-        </div>
 
-        <div class="space-y-1.5 pt-1 border-t">
-          <div class="flex justify-between items-center gap-2 px-1">
-            <h3 class="text-xs font-bold text-slate-400 truncate" id="txt-ledger-section-title">當日明細（左右滑動編輯 / 刪除）</h3>
-            <div class="flex items-center gap-2 shrink-0">
-              <button type="button" id="btn-open-dedup-tx" class="px-2 py-0.5 rounded-lg btn-secondary text-[11px] font-bold text-cyan-400">清理重複</button>
-              <span class="text-xs text-slate-400" id="txt-tx-count">0 筆</span>
+          <div id="ledger-list-wrap" class="space-y-1.5 pt-1 border-t">
+            <div class="flex justify-between items-center gap-2 px-1">
+              <h3 class="text-xs font-bold text-slate-400 truncate" id="txt-ledger-section-title">當日明細（左右滑動編輯 / 刪除）</h3>
+              <div class="flex items-center gap-2 shrink-0">
+                <button type="button" id="btn-open-dedup-tx" class="px-2 py-0.5 rounded-lg btn-secondary text-[11px] font-bold text-cyan-400">清理重複</button>
+                <span class="text-xs text-slate-400" id="txt-tx-count">0 筆</span>
+              </div>
             </div>
-          </div>
-          <div id="tx-list" class="space-y-1.5">
-            <div class="glass-card p-3 space-y-2">
-              <div class="skeleton-line w-24"></div>
-              <div class="skeleton-line w-full h-10"></div>
-              <div class="skeleton-line w-full h-10"></div>
+            <div id="tx-list" class="space-y-1.5">
+              <div class="glass-card p-3 space-y-2">
+                <div class="skeleton-line w-24"></div>
+                <div class="skeleton-line w-full h-10"></div>
+                <div class="skeleton-line w-full h-10"></div>
+              </div>
             </div>
           </div>
         </div>
@@ -779,55 +877,57 @@
             <div id="loans-list" class="space-y-2"></div>
           </div>
 
-          <div class="flex items-center justify-between gap-2 px-0.5">
-            <span class="text-xs font-bold text-slate-400">專用基金與固定扣款專戶</span>
-            <button id="btn-add-fund-account" type="button" class="text-xs btn-secondary px-2.5 py-1 rounded-lg font-semibold shrink-0">+ 新增專戶</button>
-          </div>
-          <div id="pet-fund-card" class="glass-card p-3 space-y-2">
-            <div class="flex justify-between items-start gap-2">
-              <div class="min-w-0"><h3 class="text-base font-bold truncate" id="txt-pet-fund-title">寵物專用基金</h3><p class="text-xs text-slate-400 truncate" id="txt-pet-fund-acc">專用基金帳戶</p></div>
-              <div class="flex items-center gap-2 shrink-0">
-                <div class="text-xl font-bold text-pink-400" id="txt-luna-balance">NT$ 0</div>
-                <button type="button" id="btn-del-pet-fund" class="hidden px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 text-xs font-bold">刪除</button>
-              </div>
+          <div id="luna-funds-col" class="space-y-2.5">
+            <div class="flex items-center justify-between gap-2 px-0.5">
+              <span class="text-xs font-bold text-slate-400">專用基金與固定扣款專戶</span>
+              <button id="btn-add-fund-account" type="button" class="text-xs btn-secondary px-2.5 py-1 rounded-lg font-semibold shrink-0">+ 新增專戶</button>
             </div>
-            <div class="grid grid-cols-2 gap-2 text-xs pt-2 border-t">
-              <div><span class="text-slate-400">本月存入</span><input type="number" inputmode="decimal" id="in-pet-deposit" class="w-full p-2 mt-1"></div>
-              <div>
-                <div class="flex items-center justify-between gap-1">
-                  <span class="text-slate-400">本月結餘</span>
-                  <button type="button" id="btn-pet-calc-bal" class="text-[10px] font-bold text-cyan-400">帶入上月+存入</button>
+            <div id="pet-fund-card" class="glass-card p-3 space-y-2">
+              <div class="flex justify-between items-start gap-2">
+                <div class="min-w-0"><h3 class="text-base font-bold truncate" id="txt-pet-fund-title">寵物專用基金</h3><p class="text-xs text-slate-400 truncate" id="txt-pet-fund-acc">專用基金帳戶</p></div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <div class="text-xl font-bold text-pink-400" id="txt-luna-balance">NT$ 0</div>
+                  <button type="button" id="btn-del-pet-fund" class="hidden px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 text-xs font-bold">刪除</button>
                 </div>
-                <input type="number" inputmode="decimal" id="in-pet-balance" class="w-full p-2 mt-1">
               </div>
-            </div>
-            <div id="txt-pet-prev-hint" class="text-[11px] text-slate-400"></div>
-            <button id="btn-apply-pet" class="w-full py-2 rounded-xl btn-primary font-semibold text-xs">套用專用基金</button>
-          </div>
-
-          <div id="mortgage-fund-card" class="glass-card p-3 space-y-2">
-            <div class="flex justify-between items-start gap-2">
-              <div class="min-w-0"><h3 class="text-base font-bold truncate">房貸／固定扣款專戶</h3><p class="text-xs text-slate-400 truncate" id="txt-mortgage-acc">房貸專戶</p></div>
-              <div class="flex items-center gap-2 shrink-0">
-                <div class="text-xl font-bold text-blue-400" id="txt-mortgage-balance">NT$ 0</div>
-                <button type="button" id="btn-del-mortgage-fund" class="hidden px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 text-xs font-bold">刪除</button>
-              </div>
-            </div>
-            <div class="grid grid-cols-2 gap-2 text-xs pt-2 border-t">
-              <div><span class="text-slate-400">本月應繳</span><input type="number" inputmode="decimal" id="in-mortgage-payment" class="w-full p-2 mt-1"></div>
-              <div>
-                <div class="flex items-center justify-between gap-1">
-                  <span class="text-slate-400">專戶結餘</span>
-                  <button type="button" id="btn-mort-calc-bal" class="text-[10px] font-bold text-cyan-400">帶入上月+應繳</button>
+              <div class="grid grid-cols-2 gap-2 text-xs pt-2 border-t">
+                <div><span class="text-slate-400">本月存入</span><input type="number" inputmode="decimal" id="in-pet-deposit" class="w-full p-2 mt-1"></div>
+                <div>
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="text-slate-400">本月結餘</span>
+                    <button type="button" id="btn-pet-calc-bal" class="text-[10px] font-bold text-cyan-400">帶入上月+存入</button>
+                  </div>
+                  <input type="number" inputmode="decimal" id="in-pet-balance" class="w-full p-2 mt-1">
                 </div>
-                <input type="number" inputmode="decimal" id="in-mortgage-balance" class="w-full p-2 mt-1">
               </div>
+              <div id="txt-pet-prev-hint" class="text-[11px] text-slate-400"></div>
+              <button id="btn-apply-pet" class="w-full py-2 rounded-xl btn-primary font-semibold text-xs">套用專用基金</button>
             </div>
-            <div id="txt-mort-prev-hint" class="text-[11px] text-slate-400"></div>
-            <button id="btn-apply-mortgage" class="w-full py-2 rounded-xl btn-primary font-semibold text-xs">套用房貸專戶</button>
-          </div>
 
-          <div id="custom-fund-list" class="space-y-2"></div>
+            <div id="mortgage-fund-card" class="glass-card p-3 space-y-2">
+              <div class="flex justify-between items-start gap-2">
+                <div class="min-w-0"><h3 class="text-base font-bold truncate">房貸／固定扣款專戶</h3><p class="text-xs text-slate-400 truncate" id="txt-mortgage-acc">房貸專戶</p></div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <div class="text-xl font-bold text-blue-400" id="txt-mortgage-balance">NT$ 0</div>
+                  <button type="button" id="btn-del-mortgage-fund" class="hidden px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 text-xs font-bold">刪除</button>
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-2 text-xs pt-2 border-t">
+                <div><span class="text-slate-400">本月應繳</span><input type="number" inputmode="decimal" id="in-mortgage-payment" class="w-full p-2 mt-1"></div>
+                <div>
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="text-slate-400">專戶結餘</span>
+                    <button type="button" id="btn-mort-calc-bal" class="text-[10px] font-bold text-cyan-400">帶入上月+應繳</button>
+                  </div>
+                  <input type="number" inputmode="decimal" id="in-mortgage-balance" class="w-full p-2 mt-1">
+                </div>
+              </div>
+              <div id="txt-mort-prev-hint" class="text-[11px] text-slate-400"></div>
+              <button id="btn-apply-mortgage" class="w-full py-2 rounded-xl btn-primary font-semibold text-xs">套用房貸專戶</button>
+            </div>
+
+            <div id="custom-fund-list" class="space-y-2"></div>
+          </div>
         </div>
       </section>
 
@@ -887,6 +987,10 @@
             <span class="flex items-center gap-2.5"><i data-lucide="sliders-horizontal" class="w-4 h-4 text-indigo-400"></i> 自訂分類・專案預算・共同帳本・進階整合</span>
             <i data-lucide="chevron-right" class="w-4 h-4 opacity-60"></i>
           </button>
+          <button id="btn-layout-mode" type="button" class="w-full p-2.5 rounded-xl btn-secondary flex items-center justify-between font-semibold">
+            <span class="flex items-center gap-2.5"><i data-lucide="layout-panel-left" class="w-4 h-4 text-cyan-400"></i> <span id="txt-layout-mode-label">介面模式：自動偵測</span></span>
+            <i data-lucide="refresh-cw" class="w-4 h-4 opacity-60"></i>
+          </button>
           <button id="btn-theme" class="w-full p-2.5 rounded-xl btn-secondary flex items-center justify-between font-semibold">
             <span class="flex items-center gap-2.5"><i data-lucide="monitor" class="w-4 h-4"></i> <span>外觀：跟隨系統</span></span>
             <i data-lucide="refresh-cw" class="w-4 h-4 opacity-60"></i>
@@ -937,7 +1041,7 @@
       </div>
     </div>
 
-    <nav class="fixed bottom-0 left-0 right-0 max-w-md mx-auto z-30 grid grid-cols-5 items-center gap-1">
+    <nav id="mobile-bottom-nav" class="fixed bottom-0 left-0 right-0 max-w-md mx-auto z-30 grid grid-cols-5 items-center gap-1">
       <button type="button" class="tabbar-item active" data-tab="tab-ledger">
         <i data-lucide="receipt-text" class="w-5 h-5"></i>
         <span>明細</span>
@@ -1342,7 +1446,7 @@
     </div>
   </div>
 
-  <script type="module" src="./js/core.js?v=2"></script>
+  <script type="module" src="./js/core.js?v=4"></script>
 
   <!-- 未設定 Gemini API Key 說明與快速填入彈窗 -->
   <div id="cat-ai-key-modal" role="dialog" aria-modal="true" class="hidden fixed inset-0 z-[65] bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -1767,8 +1871,8 @@
       }, true);
     })();
   </script>
-  <script type="module" src="./stage3-addons.js?v=42"></script>
-  <script type="module" src="./quick-entry.js?v=42"></script>
-  <script type="module" src="./features.js?v=6"></script>
+  <script type="module" src="./stage3-addons.js?v=43"></script>
+  <script type="module" src="./quick-entry.js?v=44"></script>
+  <script type="module" src="./features.js?v=7"></script>
 </body>
 </html>
