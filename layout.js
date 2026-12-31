@@ -150,6 +150,10 @@
     $("btn-desk-health")?.addEventListener("click", function () {
       $("more-open-health")?.click();
     });
+    $("btn-desk-manual")?.addEventListener("click", function () {
+      if (typeof window.__openAppManual === "function") window.__openAppManual("beginner");
+      else $("btn-open-app-manual")?.click();
+    });
 
     /* 雙向同步：帳本名稱、草稿徽章、通知徽章、明細副標題 */
     function mirrorText(srcId, dstId) {

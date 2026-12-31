@@ -1525,3 +1525,115 @@ export function refreshIcons(root) {
     try { window.lucide?.createIcons?.(); } catch {}
   });
 }
+
+/* ==================== 10. iOS 捷徑多重刷卡通知自動去重引擎 ==================== */
+
+export function detectDraftChannel(rawText = "", sourceApp = "") {
+  const hay = `${sourceApp || ""} ${rawText || ""}`.trim();
+  if (!hay) return "一般通知";
+  if (/apple\s*pay|line\s*pay|街口|全支付|台灣\s*pay|悠遊付|icash\s*pay|samsung\s*pay|google\s*pay|行動支付|pi\s*拍錢包/i.test(hay)) {
+    return "行動支付";
+  }
+  if (/line\s*(通知|銀行|官方|消費|刷卡)|【\s*line\s*】|\bline\b/i.test(hay)) {
+    return "LINE通知";
+  }
+  if (/銀行|richart|cube|wallet|home\s*bank|國泰|玉山|台新|中信|中國信託|永豐|聯邦|彰銀|富邦|星展|花旗|刷卡|信用卡|消費通知/i.test(hay)) {
+    return "銀行App";
+  }
+  return "一般通知";
+}
+
+function parseDraftTimestampMs(d) {
+  if (!d) return NaN;
+  if (typeof d.ts === "number" && Number.isFinite(d.ts) && d.ts > 0) return d.ts;
+  if (d.createdAt != null) {
+    if (typeof d.createdAt === "number" && Number.isFinite(d.createdAt) && d.createdAt > 0) return d.createdAt;
+    if (typeof d.createdAt?.toMillis === "function") return d.createdAt.toMillis();
+    if (typeof d.createdAt?.seconds === "number") return d.createdAt.seconds * 1000;
+    const t = Date.parse(String(d.createdAt));
+    if (Number.isFinite(t)) return t;
+  }
+  const iso = normalizeIsoDate(d.parsedDate || d.date || "");
+  if (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+    const tm = String(d.parsedTime || d.time || "00:00").trim();
+    const hm = /^\d{1,2}:\d{2}(:\d{2})?$/.test(tm) ? tm : "00:00";
+    const padded = hm.split(":").map((x) => x.padStart(2, "0")).join(":");
+    const t = Date.parse(`${iso}T${padded.length === 5 ? padded + ":00" : padded}`);
+    if (Number.isFinite(t)) return t;
+  }
+  return NaN;
+}
+
+/**
+ * 偵測同一時間窗內（預設 5 分鐘）來自銀行 App、行動支付 App 或 LINE 刷卡通知的同筆重複草稿，
+ * 保留資訊最完整的一筆為主草稿，其餘自動標記為 `_autoDup: true`。
+ */
+export function annotateSimultaneousDraftDuplicates(drafts, opts = {}) {
+  const windowMinutes = Math.max(1, Number(opts.windowMinutes ?? 5) || 5);
+  const windowMs = windowMinutes * 60 * 1000;
+  const list = (drafts || []).map((d, idx) => ({
+    ...d,
+    _origIdx: idx,
+    _channel: detectDraftChannel(d?.rawText || "", d?.sourceApp || d?.source || ""),
+    _ts: parseDraftTimestampMs(d),
+    _amtCents: Math.round(Math.abs(Number(d?.parsedAmount ?? d?.amount ?? 0)) * 100),
+    _autoDup: false,
+    _dupOfId: "",
+    _dupReason: "",
+    _dupCount: 0,
+    _dupIds: [],
+    _dupChannels: []
+  }));
+
+  const byAmt = new Map();
+  for (const item of list) {
+    if (item._amtCents <= 0 || !Number.isFinite(item._ts)) continue;
+    if (!byAmt.has(item._amtCents)) byAmt.set(item._amtCents, []);
+    byAmt.get(item._amtCents).push(item);
+  }
+
+  for (const group of byAmt.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => a._ts - b._ts || a._origIdx - b._origIdx);
+
+    const clusters = [];
+    let cur = [group[0]];
+    for (let i = 1; i < group.length; i++) {
+      const prev = cur[cur.length - 1];
+      const next = group[i];
+      if (Math.abs(next._ts - prev._ts) <= windowMs) {
+        cur.push(next);
+      } else {
+        clusters.push(cur);
+        cur = [next];
+      }
+    }
+    clusters.push(cur);
+
+    for (const cluster of clusters) {
+      if (cluster.length < 2) continue;
+      // 挑選主草稿：優先保留文字較完整、資訊量高者（同分取最早到達）
+      let primary = cluster[0];
+      for (const cand of cluster) {
+        const pLen = String(primary.rawText || "").trim().length;
+        const cLen = String(cand.rawText || "").trim().length;
+        if (cLen > pLen + 4) primary = cand;
+      }
+      const others = cluster.filter(x => x !== primary);
+      primary._dupCount = others.length;
+      primary._dupIds = others.map(o => o.id).filter(Boolean);
+      primary._dupChannels = Array.from(new Set(others.map(o => o._channel)));
+
+      for (const o of others) {
+        const diffSec = Math.max(0, Math.round(Math.abs(o._ts - primary._ts) / 1000));
+        const gapText = diffSec < 60 ? `${diffSec} 秒` : `${Math.round(diffSec / 60)} 分鐘`;
+        o._autoDup = true;
+        o._dupOfId = primary.id || "";
+        o._dupReason = `與「${primary._channel}」同金額同時間通知（間隔 ${gapText}），自動標為重複`;
+      }
+    }
+  }
+
+  return list.map(({ _origIdx, _ts, _amtCents, ...clean }) => clean);
+}
+

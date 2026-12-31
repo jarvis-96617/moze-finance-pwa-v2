@@ -10,8 +10,8 @@ import {
   getDayDiffLocal, fmtLocalIso, normalizeOverviewArrays, round2, refreshIcons,
   getNetTxAmount, applyLockedFxToTx, detectAccountCurrency, computeSingleTxAccountDeltas,
   suggestSimilarAccountMatches, classifyCsvDuplicates, buildMozeReconciliationReport,
-  recomputeBalancesFromRecords, sparkQuota
-} from "./js/utils.js?v=2";
+  recomputeBalancesFromRecords, annotateSimultaneousDraftDuplicates, sparkQuota
+} from "./js/utils.js?v=3";
 
 const app = getApps()[0];
 const auth = getAuth(app);
@@ -79,6 +79,8 @@ function bindMoreButtons() {
     openSettlementWizard();
   });
   document.getElementById("more-open-health")?.addEventListener("click", openHealthCheckModal);
+  document.getElementById("btn-open-app-manual")?.addEventListener("click", () => openAppManualModal("beginner"));
+  document.getElementById("btn-open-shortcut-guide-inline")?.addEventListener("click", () => openAppManualModal("shortcut"));
 }
 
 function checkPeriodicBackupReminder() {
@@ -121,11 +123,15 @@ function injectStage3Modals() {
     <div class="modal-sheet w-full max-w-lg p-5 space-y-3 max-h-[92vh] overflow-y-auto text-xs">
       <div class="flex justify-between items-center border-b pb-2.5">
         <h3 class="text-base font-bold flex items-center gap-1.5"><i data-lucide="bell-ring" class="w-4 h-4 text-amber-400"></i> iOS 捷徑通知草稿箱</h3>
-        <button aria-label="關閉視窗" onclick="document.getElementById('drafts-modal').classList.add('hidden')" class="text-slate-400 p-1"><i data-lucide="x" class="w-5 h-5"></i></button>
+        <div class="flex items-center gap-1.5">
+          <button type="button" id="btn-drafts-open-shortcut-guide" class="px-2.5 py-1 rounded-lg btn-secondary text-[11px] font-bold text-cyan-400">iPhone 捷徑教學</button>
+          <button aria-label="關閉視窗" onclick="document.getElementById('drafts-modal').classList.add('hidden')" class="text-slate-400 p-1"><i data-lucide="x" class="w-5 h-5"></i></button>
+        </div>
       </div>
-      <div class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-slate-300">
-        收到銀行/LINE Pay 通知後會即時出現在此。點擊草稿可標記<b>關鍵字</b>或<b>卡片帳戶</b>建立自動帶入規則，或直接連結既有紀錄避免重複。
+      <div class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-slate-300 leading-relaxed">
+        收到<b>銀行 App／行動支付（Apple Pay、LINE Pay、街口）／LINE 刷卡通知</b>後會自動出現於此。同時間（5 分鐘內）若多個 App 推播同一筆消費，系統會自動標記多餘項目為<b>「重複」</b>。
       </div>
+      <div id="drafts-dup-banner" class="hidden"></div>
       <div id="drafts-list" class="space-y-2.5"></div>
       <div id="draft-editor-box" class="hidden p-3 rounded-2xl bg-slate-800/60 border space-y-2.5"></div>
       <div class="pt-2 border-t space-y-1.5">
@@ -587,11 +593,12 @@ async function saveNotifyRules(uid) {
 function syncDraftBadgesUI() {
   const badge = document.getElementById("more-draft-badge");
   const dot = document.getElementById("nav-draft-dot");
+  const actionable = pendingDrafts.filter(d => !d._autoDup).length || pendingDrafts.length;
   if (badge) {
-    badge.textContent = String(pendingDrafts.length);
-    badge.classList.toggle("hidden", pendingDrafts.length === 0);
+    badge.textContent = String(actionable);
+    badge.classList.toggle("hidden", actionable === 0);
   }
-  if (dot) dot.classList.toggle("hidden", pendingDrafts.length === 0);
+  if (dot) dot.classList.toggle("hidden", actionable === 0);
 }
 
 async function fetchPendingDrafts(uid) {
@@ -599,8 +606,9 @@ async function fetchPendingDrafts(uid) {
     const q = query(collection(db, "users", uid, "drafts"), where("status", "==", "pending"));
     const snap = await getDocs(q);
     sparkQuota.recordRead(Math.max(1, snap.size));
-    pendingDrafts = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+    const raw = snap.docs.map(d => ({ id: d.id, ...d.data() }))
       .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+    pendingDrafts = annotateSimultaneousDraftDuplicates(raw, { windowMinutes: 5 });
     syncDraftBadgesUI();
   } catch (e) {}
 }
@@ -625,25 +633,86 @@ function matchDraftRule(rawText) {
 
 function renderDraftsModal() {
   const listEl = document.getElementById("drafts-list");
+  const dupBanner = document.getElementById("drafts-dup-banner");
   document.getElementById("draft-editor-box").classList.add("hidden");
+
+  const guideBtn = document.getElementById("btn-drafts-open-shortcut-guide");
+  if (guideBtn && !guideBtn.dataset.bound) {
+    guideBtn.dataset.bound = "1";
+    guideBtn.addEventListener("click", () => {
+      document.getElementById("drafts-modal")?.classList.add("hidden");
+      openAppManualModal("shortcut");
+    });
+  }
+
+  // 自動偵測同時間（5 分鐘內）來自銀行 App／行動支付／LINE 刷卡通知之同金額重複草稿
+  const annotated = annotateSimultaneousDraftDuplicates(pendingDrafts, { windowMinutes: 5 });
+  pendingDrafts = annotated;
   syncDraftBadgesUI();
 
-  if (!pendingDrafts.length) {
+  const autoDups = annotated.filter(d => d._autoDup);
+  if (dupBanner) {
+    if (autoDups.length > 0) {
+      dupBanner.className = "p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 flex items-center justify-between gap-2 text-xs";
+      dupBanner.innerHTML = `
+        <div class="min-w-0">
+          <div class="font-bold text-rose-400">⚡ 自動偵測到 ${autoDups.length} 則同時間重複刷卡通知</div>
+          <div class="text-[11px] text-slate-300 mt-0.5">銀行 App／行動支付／LINE 同筆消費已自動標為「重複」，確認主筆入帳時也會自動一併消除。</div>
+        </div>
+        <button type="button" id="btn-clear-auto-dup-drafts" class="shrink-0 px-2.5 py-1.5 rounded-lg btn-primary font-bold text-[11px]">一鍵清除重複</button>`;
+      dupBanner.querySelector("#btn-clear-auto-dup-drafts")?.addEventListener("click", async (ev) => {
+        const uid = auth.currentUser?.uid;
+        if (!uid) return;
+        const b = ev.currentTarget;
+        b.disabled = true; b.textContent = "清除中...";
+        try {
+          const dupIds = new Set(autoDups.map(x => x.id));
+          const batch = writeBatch(db);
+          autoDups.forEach(x => {
+            batch.update(doc(db, "users", uid, "drafts", x.id), {
+              status: "duplicate",
+              duplicateOf: x._dupOfId || "",
+              duplicateReason: x._dupReason || "同時間重複通知"
+            });
+          });
+          await batch.commit();
+          sparkQuota.recordWrite(autoDups.length);
+          pendingDrafts = pendingDrafts.filter(x => !dupIds.has(x.id));
+          renderDraftsModal();
+          window.showToast(`已自動清除 ${autoDups.length} 則重複通知草稿`);
+        } catch (err) {
+          b.disabled = false; b.textContent = "一鍵清除重複";
+          window.showToast("清除重複通知失敗，請稍後再試", true);
+        }
+      });
+    } else {
+      dupBanner.className = "hidden";
+      dupBanner.innerHTML = "";
+    }
+  }
+
+  if (!annotated.length) {
     listEl.innerHTML = `<div class="text-center text-slate-400 py-5">目前沒有待處理的 iOS 捷徑通知草稿</div>`;
   } else {
-    listEl.innerHTML = pendingDrafts.map(d => {
+    listEl.innerHTML = annotated.map(d => {
       const sug = matchDraftRule(d.rawText || "");
+      const chBadge = `<span class="px-1.5 py-0.5 rounded bg-slate-700/70 text-[10px] font-bold text-slate-200">${escHtml(d._channel || "一般通知")}</span>`;
+      const dupTag = d._autoDup
+        ? `<span class="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold">重複（自動標記）</span>`
+        : (d._dupCount > 0 ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">主筆（含 ${d._dupCount} 則重複通知）</span>` : "");
       return `
-        <div class="p-2.5 rounded-2xl bg-slate-800/50 border space-y-1.5">
-          <div class="flex justify-between items-start gap-2">
-            <div class="font-medium text-slate-200 leading-relaxed">${escHtml(d.rawText)}</div>
-            <span class="font-extrabold text-amber-400 shrink-0">NT$ ${Number(d.parsedAmount || 0).toLocaleString()}</span>
+        <div class="p-2.5 rounded-2xl ${d._autoDup ? "bg-rose-500/5 border border-rose-500/30 opacity-80" : "bg-slate-800/50 border"} space-y-1.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-1.5 flex-wrap">${chBadge}${dupTag}</div>
+            <span class="font-extrabold ${d._autoDup ? "text-slate-400 line-through" : "text-amber-400"} shrink-0">NT$ ${Number(d.parsedAmount || 0).toLocaleString()}</span>
           </div>
+          <div class="font-medium text-slate-200 leading-relaxed">${escHtml(d.rawText)}</div>
+          ${d._autoDup && d._dupReason ? `<div class="text-[11px] text-rose-300">ℹ ${escHtml(d._dupReason)}</div>` : ""}
           <div class="text-xs text-slate-400 flex flex-wrap justify-between items-center gap-1">
             <span>${escHtml(d.parsedDate || "")} ${escHtml(d.parsedTime || "")} · 帶入：${escHtml(sug.account)} / ${escHtml(sug.mainCat)}-${escHtml(sug.subCat)}</span>
             <div class="flex gap-1.5">
-              <button data-did="${escHtml(d.id)}" class="btn-edit-draft px-2.5 py-1 rounded btn-primary font-semibold">標記/入帳</button>
-              <button data-did="${escHtml(d.id)}" class="btn-del-draft px-2.5 py-1 rounded btn-secondary text-rose-400">刪除</button>
+              <button data-did="${escHtml(d.id)}" class="btn-edit-draft px-2.5 py-1 rounded ${d._autoDup ? "btn-secondary" : "btn-primary"} font-semibold">${d._autoDup ? "仍要入帳" : "標記/入帳"}</button>
+              <button data-did="${escHtml(d.id)}" class="btn-del-draft px-2.5 py-1 rounded btn-secondary text-rose-400">${d._autoDup ? "標記重複移除" : "刪除"}</button>
             </div>
           </div>
         </div>`;
@@ -652,11 +721,17 @@ function renderDraftsModal() {
     listEl.querySelectorAll(".btn-edit-draft").forEach(b => b.addEventListener("click", () => openDraftEditor(b.dataset.did)));
     listEl.querySelectorAll(".btn-del-draft").forEach(b => b.addEventListener("click", async () => {
       const did = b.dataset.did;
-      await deleteDoc(doc(db, "users", auth.currentUser.uid, "drafts", did));
-      sparkQuota.recordDelete(1);
+      const target = pendingDrafts.find(x => x.id === did);
+      if (target?._autoDup) {
+        await updateDoc(doc(db, "users", auth.currentUser.uid, "drafts", did), { status: "duplicate", duplicateOf: target._dupOfId || "" });
+        sparkQuota.recordWrite(1);
+      } else {
+        await deleteDoc(doc(db, "users", auth.currentUser.uid, "drafts", did));
+        sparkQuota.recordDelete(1);
+      }
       pendingDrafts = pendingDrafts.filter(x => x.id !== did);
       renderDraftsModal();
-      window.showToast("已刪除草稿");
+      window.showToast(target?._autoDup ? "已標記為重複並移除" : "已刪除草稿");
     }));
   }
 
@@ -798,10 +873,18 @@ function openDraftEditor(draftId) {
         await saveNotifyRules(uid);
         sparkQuota.recordWrite(1);
       }
-      await updateDoc(doc(db, "users", uid, "drafts", draft.id), { status: "confirmed", linkedTxId: txRef.id });
-      sparkQuota.recordWrite(1);
-      pendingDrafts = pendingDrafts.filter(x => x.id !== draft.id);
-      renderDraftsModal(); window.showToast("已確認入帳並記憶規則");
+      const pairedDups = pendingDrafts.filter(x => x._dupOfId === draft.id && x.id !== draft.id);
+      const dBatch = writeBatch(db);
+      dBatch.update(doc(db, "users", uid, "drafts", draft.id), { status: "confirmed", linkedTxId: txRef.id });
+      pairedDups.forEach(pd => {
+        dBatch.update(doc(db, "users", uid, "drafts", pd.id), { status: "duplicate", duplicateOf: draft.id, linkedTxId: txRef.id });
+      });
+      await dBatch.commit();
+      sparkQuota.recordWrite(1 + pairedDups.length);
+      const removedIds = new Set([draft.id, ...pairedDups.map(x => x.id)]);
+      pendingDrafts = pendingDrafts.filter(x => !removedIds.has(x.id));
+      renderDraftsModal();
+      window.showToast(pairedDups.length ? `已確認入帳並自動消除 ${pairedDups.length} 則重複通知` : "已確認入帳並記憶規則");
     } finally {
       draftBusy = false;
       if (confirmBtn) confirmBtn.disabled = false;
@@ -814,10 +897,19 @@ function openDraftEditor(draftId) {
     if (!linkedId) return alert("請先選擇要連結的既有紀錄");
     draftBusy = true;
     try {
-      await updateDoc(doc(db, "users", auth.currentUser.uid, "drafts", draft.id), { status: "linked", linkedTxId: linkedId });
-      sparkQuota.recordWrite(1);
-      pendingDrafts = pendingDrafts.filter(x => x.id !== draft.id);
-      renderDraftsModal(); window.showToast("已連結既有紀錄並消除草稿");
+      const uid = auth.currentUser.uid;
+      const pairedDups = pendingDrafts.filter(x => x._dupOfId === draft.id && x.id !== draft.id);
+      const dBatch = writeBatch(db);
+      dBatch.update(doc(db, "users", uid, "drafts", draft.id), { status: "linked", linkedTxId: linkedId });
+      pairedDups.forEach(pd => {
+        dBatch.update(doc(db, "users", uid, "drafts", pd.id), { status: "duplicate", duplicateOf: draft.id, linkedTxId: linkedId });
+      });
+      await dBatch.commit();
+      sparkQuota.recordWrite(1 + pairedDups.length);
+      const removedIds = new Set([draft.id, ...pairedDups.map(x => x.id)]);
+      pendingDrafts = pendingDrafts.filter(x => !removedIds.has(x.id));
+      renderDraftsModal();
+      window.showToast(pairedDups.length ? `已連結既有紀錄並同步消除 ${pairedDups.length} 則重複通知` : "已連結既有紀錄並消除草稿");
     } finally {
       draftBusy = false;
     }
@@ -2437,3 +2529,205 @@ async function openHealthCheckModal(opts = {}) {
     body.innerHTML = `<div class="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300">診斷失敗：${escHtml(err?.message || err)}</div>`;
   }
 }
+
+/* =====================================================================
+   App 內建完整使用說明書（全新手／MOZE與他牌轉移／iPhone捷徑自動化／免費額度FAQ）
+   ===================================================================== */
+const IPHONE_SHORTCUT_REF_URL = "https://www.icloud.com/shortcuts/cefe63b13c9d40c18f63ed52463a73fa";
+
+function openAppManualModal(initialTab = "beginner") {
+  let activeTab = ["beginner", "migration", "shortcut", "faq"].includes(initialTab) ? initialTab : "beginner";
+  let m = document.getElementById("app-manual-modal");
+  if (!m) {
+    m = document.createElement("div");
+    m.id = "app-manual-modal";
+    m.setAttribute("role", "dialog");
+    m.setAttribute("aria-modal", "true");
+    m.className = "hidden fixed inset-0 z-[70] bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4";
+    m.innerHTML = `
+      <div class="modal-sheet w-full max-w-2xl px-5 max-h-[90vh] text-xs">
+        <div class="flex justify-between items-center border-b">
+          <div>
+            <h3 class="text-base font-bold text-cyan-400">VALT v2 使用說明書與無痛轉移指南</h3>
+            <div class="text-[11px] text-slate-400 mt-0.5">全新手上手 · MOZE／其他 App 轉移 · iPhone 捷徑自動化 · 免費額度守則</div>
+          </div>
+          <button type="button" id="manual-close-btn" aria-label="關閉視窗" class="text-slate-400 p-1">✕</button>
+        </div>
+        <div id="manual-tab-bar" class="flex gap-1.5 py-2 border-b overflow-x-auto shrink-0">
+          <button type="button" data-mtab="beginner" class="manual-tab-btn shrink-0 px-3 py-1.5 rounded-xl font-bold">全新手上手</button>
+          <button type="button" data-mtab="migration" class="manual-tab-btn shrink-0 px-3 py-1.5 rounded-xl font-bold">MOZE／他牌轉移</button>
+          <button type="button" data-mtab="shortcut" class="manual-tab-btn shrink-0 px-3 py-1.5 rounded-xl font-bold">iPhone 捷徑自動化</button>
+          <button type="button" data-mtab="faq" class="manual-tab-btn shrink-0 px-3 py-1.5 rounded-xl font-bold">免費額度與 FAQ</button>
+        </div>
+        <div id="manual-body" class="modal-scroll-body space-y-3 leading-relaxed"></div>
+      </div>`;
+    document.body.appendChild(m);
+    m.querySelector("#manual-close-btn").onclick = () => m.classList.add("hidden");
+    m.addEventListener("click", (e) => { if (e.target === m) m.classList.add("hidden"); });
+  }
+
+  const renderTab = () => {
+    m.querySelectorAll(".manual-tab-btn").forEach(b => {
+      const on = b.dataset.mtab === activeTab;
+      b.className = `manual-tab-btn shrink-0 px-3 py-1.5 rounded-xl font-bold ${on ? "btn-primary" : "btn-secondary"}`;
+    });
+    const body = m.querySelector("#manual-body");
+    if (activeTab === "beginner") {
+      body.innerHTML = `
+        <div class="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/25 space-y-1.5">
+          <div class="font-bold text-sm text-cyan-400">1. 安裝成手機／電腦原生感 App（PWA）</div>
+          <div class="text-slate-300 space-y-1">
+            <div>• <b>iPhone / iPad（Safari）</b>：點底部「分享」→「<b>加入主畫面</b>」即可全螢幕開啟。</div>
+            <div>• <b>Android（Chrome）</b>：點右上角「⋮」→「<b>安裝應用程式 / 加到主畫面</b>」。</div>
+            <div>• <b>電腦（Chrome / Edge）</b>：點網址列右側「安裝」圖示，享有 4K 一頁式獨立視窗工作台。</div>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
+          <div class="font-bold text-sm">2. 電腦一頁式 vs 手機單手雙介面</div>
+          <div class="text-slate-300 space-y-1">
+            <div>• <b>手機版</b>：底部 4 分頁 + 中央大「＋」快速記帳，明細<b>左滑刪除、右滑編輯</b>。</div>
+            <div>• <b>電腦版</b>：左側 252px 固定工作台，4 分頁皆一頁式呈現；支援快捷鍵 <b>N</b> 記帳、<b>/</b> 搜尋、<b>1–4</b> 切分頁、<b>[ ]</b> 切月、<b>Esc</b> 關閉視窗。</div>
+            <div>• 可隨時在「更多 → 介面模式」或側邊欄底部手動切換「自動 / 電腦 / 手機」。</div>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
+          <div class="font-bold text-sm">3. 5 分鐘開帳與第一筆記帳</div>
+          <div class="text-slate-300 space-y-1">
+            <div><b>Step 1 建立帳戶</b>：前往「資產 → + 新增帳戶」，依序建立現金、常用銀行與信用卡（信用卡未繳欠款請填<b>負數</b>，並填入<b>結帳日／繳款日／扣款銀行</b>，系統會自動追蹤已出帳帳單與卡費補水）。</div>
+            <div><b>Step 2 快速記帳</b>：點「＋」（或按 <b>N</b>），支援直接輸入算式（如 <code>120+45*2</code> 按 <code>=</code>）、跨幣別轉帳（TWD/JPY/USD/KRW）與「存為常用組合」。</div>
+            <div><b>Step 3 隱私保護</b>：到「更多 → 安全、通知與工具 → App 鎖」設定 PIN / Face ID，開啟前自動遮蔽餘額不閃現。</div>
+          </div>
+        </div>`;
+    } else if (activeTab === "migration") {
+      body.innerHTML = `
+        <div class="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-1.5">
+          <div class="font-bold text-sm text-emerald-400">從 MOZE 無痛轉移（零資料缺失 5 步驟）</div>
+          <ol class="list-decimal pl-4 space-y-1.5 text-slate-300">
+            <li><b>MOZE 匯出全歷史 CSV</b>：MOZE「設定 → 匯出資料（CSV）」→ 範圍選<b>全部時間</b>（務必包含各帳戶「初始金額」列，UTF-8/Big5 皆自動辨識）。</li>
+            <li><b>選擇匯入模式</b>：於 VALT「更多 → CSV 匯入」上傳檔案。首次轉移選<b>「全量重建模式」</b>；日後補匯某段期間選<b>「增量匯入模式」</b>。</li>
+            <li><b>一鍵批次處理相似帳戶／信用卡</b>：若與既有帳戶名稱相似，系統會彈出批次對應視窗（嚴格隔離<b>銀行 vs 信用卡</b>絕不誤合併），點一下「套用全部系統建議」即可繼續。</li>
+            <li><b>智慧 Multiset 去重</b>：同日合法多次消費（如搭兩次捷運）自動保留；與雲端重疊者自動略過或一鍵批次確認。</li>
+            <li><b>檢視逐帳戶對帳表</b>：匯入完成自動顯示《MOZE CSV vs VALT 逐帳戶對帳表》，未來分期自動區隔不提前扣帳，確保每一筆餘額 0 誤差。</li>
+          </ol>
+          <div class="pt-1 flex gap-2">
+            <button type="button" id="manual-goto-csv" class="px-3 py-1.5 rounded-xl btn-primary font-bold">立即開啟 CSV 匯入</button>
+            <button type="button" id="manual-goto-recon" class="px-3 py-1.5 rounded-xl btn-secondary font-bold">檢視上次對帳表</button>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
+          <div class="font-bold text-sm">從其他記帳 App 轉移（記帳城市／CWMoney／Moneybook／Excel）</div>
+          <div class="text-slate-300 space-y-1">
+            <div>1. 點「更多 → CSV 匯入 → <b>下載 CSV 範本</b>」，用 Excel 或 Google 試算表開啟標準 16 欄位格式。</div>
+            <div>2. 只需填入關鍵欄位：<b>帳戶、幣種、記錄類型</b>（支出/收入/轉出/轉入/初始金額）、<b>主類別、子類別、金額</b>（支出填負數、收入填正數）、<b>日期</b>（支援西元或民國年）。</div>
+            <div>3. <b>省時技巧</b>：若不想整理數年前舊帳，只需整理最近 1–3 個月明細，並在最前面為每個帳戶加一列 <code>記錄類型 = 初始金額</code> 填入期初餘額即可立刻準確！</div>
+          </div>
+        </div>`;
+      body.querySelector("#manual-goto-csv")?.addEventListener("click", () => {
+        m.classList.add("hidden");
+        document.getElementById("more-open-csv")?.click();
+      });
+      body.querySelector("#manual-goto-recon")?.addEventListener("click", () => {
+        m.classList.add("hidden");
+        showMozeReconciliationModal(null);
+      });
+    } else if (activeTab === "shortcut") {
+      body.innerHTML = `
+        <div class="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="font-bold text-sm text-amber-400">iPhone 捷徑自動化：刷卡通知自動提醒記帳＋防重複</div>
+            <a href="${IPHONE_SHORTCUT_REF_URL}" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-xl btn-primary font-bold text-[11px] inline-flex items-center gap-1">開啟參考 iPhone 捷徑 ↗</a>
+          </div>
+          <p class="text-slate-300">
+            支援在收到<b>銀行 App、行動支付（Apple Pay／LINE Pay／街口／全支付）或 LINE 刷卡通知</b>時，透過 iOS 捷徑自動化於<b>通知欄即時提醒記帳</b>並送入 VALT 草稿箱；同一筆消費若同時跳出多個通知，系統會<b>自動標記為重複</b>！
+          </p>
+        </div>
+
+        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
+          <div class="font-bold text-sm text-cyan-400">步驟一：匯入捷徑並取得 VALT 專屬金鑰</div>
+          <ol class="list-decimal pl-4 space-y-1 text-slate-300">
+            <li>在 iPhone 上點擊上方「<b>開啟參考 iPhone 捷徑</b>」按鈕（<code>icloud.com/shortcuts/...</code>）加入您的「捷徑」App。</li>
+            <li>回到 VALT「<b>更多 → 自訂分類・進階整合</b>」，展開「進階整合」複製您的 <b>UID</b> 與 <b>iOS 捷徑專屬 Token</b>，貼入捷徑設定欄位即可完成綁定。</li>
+          </ol>
+          <div class="pt-1 flex gap-2">
+            <button type="button" id="manual-goto-token" class="px-3 py-1.5 rounded-xl btn-secondary font-bold text-cyan-400">前往複製 UID 與 Token</button>
+            <button type="button" id="manual-goto-drafts" class="px-3 py-1.5 rounded-xl btn-secondary font-bold text-amber-400">開啟通知草稿箱</button>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
+          <div class="font-bold text-sm text-cyan-400">步驟二：設定 iPhone 個人自動化（刷卡自動觸發通知欄提醒）</div>
+          <ol class="list-decimal pl-4 space-y-1 text-slate-300">
+            <li>開啟 iPhone 內建「<b>捷徑</b>」App → 切換底部「<b>自動化</b>」分頁 → 點右上角「<b>＋</b>」建立個人自動化。</li>
+            <li>依您常用的消費方式新增觸發條件（可同時建立多組）：
+              <div class="pl-2 mt-1 space-y-0.5 text-[11px] text-slate-300">
+                <div>• <b>Apple Pay 感應刷卡</b>：選「<b>交易</b>」→ 勾選所有常用卡片 → 選「<b>立即執行</b>」。</div>
+                <div>• <b>LINE Pay／街口／銀行 App 付款</b>：選「<b>App</b>」→ 勾選 LINE Pay、街口支付、各銀行 App → 選「<b>已關閉</b>」並選「<b>立即執行</b>」（付完切回畫面立刻在通知欄提醒記帳）。</div>
+                <div>• <b>銀行刷卡簡訊／Email 通知</b>：選「<b>訊息</b>」或「<b>電子郵件</b>」→ 寄件人或包含文字填「消費／刷卡／NT$」→ 選「<b>立即執行</b>」。</div>
+              </div>
+            </li>
+            <li>動作選擇「<b>執行捷徑</b>」→ 挑選您剛剛匯入的記帳捷徑，並確認已允許「通知」權限，刷卡後手機通知欄就會自動彈出記帳提醒！</li>
+          </ol>
+        </div>
+
+        <div class="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+          <div class="font-bold text-sm text-emerald-400">步驟三：銀行 App＋行動支付＋LINE 同時通知自動防重複</div>
+          <div class="text-slate-300 space-y-1">
+            <div>• 刷卡時常見 <b>Apple Pay／LINE Pay</b>、<b>銀行 App</b> 與 <b>LINE 銀行官方帳號</b>在幾秒內同時推播同一筆消費。</div>
+            <div>• VALT 草稿箱內建<b> 5 分鐘同金額多重通知去重引擎</b>：自動辨識來源通道（<code>行動支付</code>／<code>銀行App</code>／<code>LINE通知</code>），保留資訊最完整的一筆為<b>主筆</b>，其餘自動標記為<b>「重複（自動標記）」</b>。</div>
+            <div>• 您只需點擊主筆「<b>標記/入帳</b>」，系統會<b>自動連同該筆的重複通知一併消除</b>；也可點上方「<b>一鍵清除重複</b>」批次整理，完全不用手動一筆筆刪！</div>
+          </div>
+        </div>`;
+      body.querySelector("#manual-goto-token")?.addEventListener("click", () => {
+        m.classList.add("hidden");
+        document.getElementById("btn-open-manage")?.click();
+        setTimeout(() => {
+          const advBody = document.getElementById("adv-cfg-body");
+          if (advBody?.classList.contains("hidden")) document.getElementById("btn-toggle-adv-cfg")?.click();
+          document.getElementById("cfg-shortcut-token")?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 120);
+      });
+      body.querySelector("#manual-goto-drafts")?.addEventListener("click", () => {
+        m.classList.add("hidden");
+        document.getElementById("more-open-drafts")?.click();
+      });
+    } else {
+      body.innerHTML = `
+        <div class="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/25 space-y-1.5">
+          <div class="font-bold text-sm text-cyan-400">Firebase Spark 100% 免費額度守則</div>
+          <div class="text-slate-300 space-y-1">
+            <div>• 每日免費上限：<b>50,000 次讀取 / 20,000 次寫入 / 20,000 次刪除</b>；日常記帳單日僅耗約 1%–3%。</div>
+            <div>• 「資料健檢」預設 <b>0 額外讀取</b>（只掃已載入月份），需要全歷史掃描時才需主動點「深度掃描」。</div>
+            <div>• 若單次匯入 CSV 或還原 JSON 超過 <b>20,000 筆</b>，建議依年份拆成兩份分兩天匯入（JSON 以原 ID 覆寫，隔日續傳絕不重複）。</div>
+            <div>• 收據照片、頭像與自訂類別圖示全存於本機 IndexedDB，零雲端檔案費；換手機前請至「照片備份／還原」打包帶走。</div>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-2">
+          <div class="font-bold text-sm">常見問題（FAQ）</div>
+          <div class="space-y-1.5 text-slate-300">
+            <div><b>Q：匯入 MOZE 後總資產跟 MOZE 差一點？</b><br>A：點「更多 → 資料完整性健檢 → 檢視 MOZE 對帳表」，通常因缺少最早的「初始金額」列、帳戶設為不計入總額（專戶），或含有未來日期分期（VALT 不提前扣未來分期）。</div>
+            <div><b>Q：忘記 App 鎖的 PIN 碼怎麼辦？</b><br>A：在解鎖頁最下方點「忘記 PIN？登出並重設本機鎖」，重新登入即可，雲端帳務資料完全不受影響。</div>
+            <div><b>Q：離線（搭飛機／地下室）可以記帳嗎？</b><br>A：可以！離線記帳會先排入本機佇列，恢復網路後自動同步到雲端。</div>
+            <div><b>Q：改版後怎麼確認已更新到最新版？</b><br>A：連網狀態下重新整理頁面（或重開 PWA 一次），Service Worker 會自動切換最新版本。</div>
+          </div>
+        </div>`;
+    }
+    refreshIcons(m);
+  };
+
+  m.querySelectorAll(".manual-tab-btn").forEach(b => {
+    b.onclick = () => {
+      activeTab = b.dataset.mtab;
+      renderTab();
+    };
+  });
+
+  m.classList.remove("hidden");
+  renderTab();
+}
+
+window.__openAppManual = openAppManualModal;
+

@@ -15,7 +15,7 @@ import {
   estimateLoanPaymentSplit, getLoanRateForMonth, refreshIcons,
   computeSingleTxAccountDeltas, computeSharedBookSettlement, txToTwdLocked,
   suggestExistingDuplicateAccounts, sparkQuota
-} from "./utils.js?v=2";
+} from "./utils.js?v=3";
 
 window.__finModuleOK = true;
 const firebaseConfig = {

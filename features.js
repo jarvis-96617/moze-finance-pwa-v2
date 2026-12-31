@@ -6,7 +6,7 @@ import {
 import {
   normalizeOverviewArrays, normalizeIsoDate, toTwd, detectAccountCurrency, refreshIcons,
   computeCardStatementStatus, sparkQuota
-} from "./js/utils.js?v=2";
+} from "./js/utils.js?v=3";
 
 const db = getFirestore(getApps()[0]);
 const $ = (id) => document.getElementById(id);

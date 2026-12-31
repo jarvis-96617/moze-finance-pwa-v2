@@ -972,6 +972,10 @@ html[data-device="desktop"] #stock-modal .modal-sheet,
 html[data-device="desktop"] #accounts-modal .modal-sheet {
   max-width: 680px !important;
 }
+html[data-device="desktop"] #app-manual-modal .modal-sheet,
+html[data-device="desktop"] #drafts-modal .modal-sheet {
+  max-width: 760px !important;
+}
 
 /* 桌面快速記帳彈窗：寬幅置中卡片 + 6 欄分類 + 3 欄表單 */
 html[data-device="desktop"] body #qe-sheet-card {

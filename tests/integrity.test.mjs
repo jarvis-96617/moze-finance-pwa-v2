@@ -10,7 +10,8 @@ import {
   computeCardStatementStatus, computeAggregatedCardGaps, computeSharedBookSettlement,
   suggestSimilarAccountMatches, suggestExistingDuplicateAccounts, inferAccountCategory,
   classifyCsvDuplicates, findDuplicateGroupsFast, buildMozeReconciliationReport,
-  recomputeBalancesFromRecords, sparkQuota
+  recomputeBalancesFromRecords, sparkQuota,
+  detectDraftChannel, annotateSimultaneousDraftDuplicates
 } from "../js/utils.js";
 
 test("MOZE CSV: normalizes ROC dates & single-digit dates and handles both negative & positive fee signs accurately", () => {
@@ -429,4 +430,44 @@ test("Transfer pairing preserves incoming toFee, USD cents dedup precision, and 
   assert.equal(parsed.records.length, 0);
   assert.equal(parsed.skippedRows.length, 1);
 });
+
+test("Simultaneous notification auto-dedup marks extra Bank/MobilePay/LINE drafts within 5 min as duplicates", () => {
+  assert.equal(detectDraftChannel("Apple Pay 刷卡 NT$250 星巴克", ""), "行動支付");
+  assert.equal(detectDraftChannel("LINE Pay 消費通知 250 元", "LINE Pay"), "行動支付");
+  assert.equal(detectDraftChannel("國泰世華 LINE 官方帳號消費通知 NT$250", "LINE"), "LINE通知");
+  assert.equal(detectDraftChannel("台新 Richart 刷卡消費 NT$250", "台新銀行"), "銀行App");
+
+  const t0 = Date.UTC(2026, 11, 31, 4, 0, 0); // 12:00:00
+  const drafts = [
+    // Simultaneous 3-channel burst for the same $250 coffee within 20 seconds
+    { id: "d1", amount: 250, rawText: "LINE 官方帳號消費通知 NT$250", sourceApp: "LINE", createdAt: t0 },
+    { id: "d2", amount: 250, merchant: "星巴克信義門市", account: "台新玫瑰Giving卡", rawText: "Apple Pay 刷卡 NT$250 星巴克信義門市", sourceApp: "Apple Pay", createdAt: t0 + 8_000 },
+    { id: "d3", amount: 250, merchant: "星巴克", rawText: "台新銀行 App 刷卡消費 NT$250 星巴克", sourceApp: "台新銀行", createdAt: t0 + 18_000 },
+    // Different amount at the same time -> NOT duplicate
+    { id: "d4", amount: 85, merchant: "7-ELEVEN", rawText: "街口支付 85 元", sourceApp: "街口支付", createdAt: t0 + 30_000 },
+    // Same amount $250, but 12 minutes later (> 5 min window) -> NOT duplicate
+    { id: "d5", amount: 250, merchant: "全家便利商店", rawText: "Apple Pay 刷卡 NT$250 全家", sourceApp: "Apple Pay", createdAt: t0 + 12 * 60_000 }
+  ];
+
+  const out = annotateSimultaneousDraftDuplicates(drafts, { windowMinutes: 5 });
+  const byId = Object.fromEntries(out.map(d => [d.id, d]));
+
+  // d2 has both merchant + account + longer rawText, so it should win as primary
+  assert.equal(byId.d2._autoDup, false);
+  assert.equal(byId.d2._dupCount, 2);
+  assert.deepEqual(byId.d2._dupIds.sort(), ["d1", "d3"]);
+
+  // d1 and d3 are marked as auto duplicates pointing to d2
+  assert.equal(byId.d1._autoDup, true);
+  assert.equal(byId.d1._dupOfId, "d2");
+  assert.equal(byId.d3._autoDup, true);
+  assert.equal(byId.d3._dupOfId, "d2");
+
+  // d4 (different amount) and d5 (>5 min later) are NOT duplicates
+  assert.equal(byId.d4._autoDup, false);
+  assert.equal(byId.d4._dupCount, 0);
+  assert.equal(byId.d5._autoDup, false);
+  assert.equal(byId.d5._dupCount, 0);
+});
+
 

@@ -9,7 +9,7 @@ import {
   evaluateSafeMath, applyLockedFxToTx, txToTwdLocked, computeSingleTxAccountDeltas,
   computeAggregatedCardGaps, findDuplicateGroupsFast, sparkQuota,
   fmtLocalIso, computeCardStatementStatus
-} from "./js/utils.js?v=2";
+} from "./js/utils.js?v=3";
 
 const app = getApps()[0];
 const auth = getAuth(app);
