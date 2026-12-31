@@ -2656,11 +2656,15 @@ function openAppManualModal(initialTab = "beginner") {
         }
       };
 
+      const VALT_SHORTCUT_ICLOUD_URL = "https://www.icloud.com/shortcuts/946fa9eb2b454733b5e7d8a22fabda42";
       body.innerHTML = `
-        <div class="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-1.5">
-          <div class="font-bold text-sm text-amber-400">VALT iPhone 捷徑自動化：刷卡通知提醒記帳＋自動防重複</div>
+        <div class="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="font-bold text-sm text-amber-400">VALT iPhone 捷徑自動化：刷卡通知提醒記帳＋自動防重複</div>
+            <a href="${VALT_SHORTCUT_ICLOUD_URL}" target="_blank" rel="noopener noreferrer" class="px-3.5 py-1.5 rounded-xl btn-primary font-bold text-xs inline-flex items-center gap-1">⚡ 一鍵安裝 VALT 捷徑 ↗</a>
+          </div>
           <p class="text-slate-300">
-            支援在收到<b>銀行 App、行動支付（Apple Pay／LINE Pay／街口／全支付）或 LINE 刷卡通知</b>時，透過 iOS 捷徑自動化於<b>通知欄即時提醒記帳</b>並送入 VALT 草稿箱；同一筆消費若同時跳出多個通知，系統會<b>自動標記為重複</b>！
+            點擊上方按鈕即可在 iPhone 一鍵匯入 <b>VALT 記帳提醒捷徑</b>！支援在收到<b>銀行 App、行動支付（Apple Pay／LINE Pay／街口／全支付）或 LINE 刷卡通知</b>時，於<b>通知欄即時提醒記帳</b>並送入 VALT 草稿箱；同一筆消費若同時跳出多個通知，系統會<b>自動標記為重複</b>！
           </p>
         </div>
 
