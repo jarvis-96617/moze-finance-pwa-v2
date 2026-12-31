@@ -8,9 +8,9 @@ import {
   calcSteppedMonthlyPayment, CSV_HEADERS, toCsvLine,
   applyLockedFxToTx, txToTwdLocked, computeSingleTxAccountDeltas,
   computeCardStatementStatus, computeAggregatedCardGaps, computeSharedBookSettlement,
-  suggestSimilarAccountMatches, suggestExistingDuplicateAccounts,
+  suggestSimilarAccountMatches, suggestExistingDuplicateAccounts, inferAccountCategory,
   classifyCsvDuplicates, findDuplicateGroupsFast, buildMozeReconciliationReport,
-  sparkQuota
+  recomputeBalancesFromRecords, sparkQuota
 } from "../js/utils.js";
 
 test("MOZE CSV: normalizes ROC dates & single-digit dates and handles both negative & positive fee signs accurately", () => {
@@ -324,3 +324,109 @@ test("Security helpers: safe math, GAS URL validation, and XSS escaping", () => 
   assert.equal(escaped.includes('"'), false);
   assert.equal(escaped.includes("'"), false);
 });
+
+test("Same-month future installment & future transfer target leg cause zero opening snapshot drift", () => {
+  const asOfDate = "2026-12-15";
+  const csv = [
+    CSV_HEADERS.join(","),
+    toCsvLine(["台新卡", "TWD", "初始金額", "", "", 0, 0, 0, "開帳", "", "2026-01-01", "00:00", "", "", "", ""]),
+    toCsvLine(["台新卡", "TWD", "支出", "飲食", "午餐", -1000, 0, 0, "已發生消費", "", "2026-12-10", "12:00", "", "", "", ""]),
+    toCsvLine(["台新卡", "TWD", "支出", "購物", "分期", -5000, 0, 0, "同月未來分期", "", "2026-12-25", "12:00", "", "", "", ""]),
+    toCsvLine(["國泰銀行", "TWD", "轉出", "", "", -3000, 0, 0, "預約繳卡", "", "2026-12-28", "09:00", "", "", "", ""]),
+    toCsvLine(["台新卡", "TWD", "轉入", "", "", 3000, 0, 0, "預約繳卡", "", "2026-12-28", "09:00", "", "", "", ""])
+  ].join("\n");
+
+  const parsed = parseMozeCsv(csv, { asOfDate });
+  const { merged } = pairMozeTransfers(parsed.records);
+  const rec = recomputeBalancesFromRecords(merged, { asOfDate, currenciesByAcc: { "台新卡": "TWD", "國泰銀行": "TWD" } });
+
+  assert.equal(rec.accBalances["台新卡"], -1000);
+  assert.equal(rec.futureByAcc["台新卡"], -2000); // -5000 future spend + 3000 future transfer inflow
+  assert.equal(rec.futureByAcc["國泰銀行"], -3000);
+  assert.equal(Object.prototype.hasOwnProperty.call(rec.initialAnchorsByAcc, "台新卡"), true);
+  assert.equal(rec.initialAnchorsByAcc["台新卡"], 0);
+
+  const nonInitial = merged.filter(r => r.type !== "初始金額");
+  const preSnap = computePreMonthSnapshots(rec.accBalances, nonInitial, "2026-12", { "台新卡": "TWD", "國泰銀行": "TWD" }, undefined, asOfDate);
+  assert.equal(preSnap["台新卡"], 0);
+  assert.equal(preSnap["國泰銀行"], 0);
+});
+
+test("Account similarity strictly isolates Bank vs Credit Card and prevents cyclic/double existing merge pairs", () => {
+  assert.equal(inferAccountCategory("玉山銀行"), "銀行");
+  assert.equal(inferAccountCategory("玉山信用卡"), "信用卡");
+
+  const existing = [
+    { name: "國泰世華銀行", currency: "TWD", category: "銀行" },
+    { name: "玉山銀行", currency: "TWD", category: "銀行" },
+    { name: "玉山 Unicard", currency: "TWD", category: "信用卡" },
+    { name: "玉山Unicard", currency: "TWD", category: "信用卡" }
+  ];
+  // Import similarity: must NEVER suggest merging 玉山信用卡 into 玉山銀行
+  const imp = suggestSimilarAccountMatches(["玉山信用卡", "國泰世華信用卡", "玉山Unicard卡"], existing, {});
+  assert.equal(imp.find(x => x.incomingName === "玉山信用卡").suggestedAction, "create");
+  assert.equal(imp.find(x => x.incomingName === "國泰世華信用卡").suggestedAction, "create");
+  assert.equal(imp.find(x => x.incomingName === "玉山Unicard卡").suggestedAction, "merge");
+
+  // Existing duplicate advisor: must NEVER pair 銀行 with 信用卡, nor double-use any account
+  const pairs = suggestExistingDuplicateAccounts([
+    { name: "玉山銀行", currency: "TWD", category: "銀行", values: [50000] },
+    { name: "玉山信用卡", currency: "TWD", category: "信用卡", values: [-3000] },
+    { name: "玉山 Unicard", currency: "TWD", category: "信用卡", card: { closingDay: 5 }, values: [-1000] },
+    { name: "玉山Unicard", currency: "TWD", category: "信用卡", values: [-200] },
+    { name: "玉山 Unicard卡", currency: "TWD", category: "信用卡", values: [0] }
+  ]);
+  assert.equal(pairs.some(p => (p.source.includes("銀行") && p.target.includes("卡")) || (p.target.includes("銀行") && p.source.includes("卡"))), false);
+  const seen = new Set();
+  for (const p of pairs) {
+    assert.equal(seen.has(p.source), false);
+    assert.equal(seen.has(p.target), false);
+    seen.add(p.source);
+    seen.add(p.target);
+  }
+});
+
+test("Credit card billing handles Feb 28 with closingDay=31, includes proxy 轉出 spend, and ignores future payments", () => {
+  const card = { name: "月末卡", currency: "TWD", category: "信用卡", closingDay: 31, dueDay: 15 };
+  const txs = [
+    { type: "支出", account: "月末卡", currency: "TWD", amount: 3000, date: "2026-02-10" },
+    { type: "轉出", account: "月末卡", currency: "TWD", amount: 1500, date: "2026-02-20", name: "代付朋友" },
+    // 未來預約繳款（> today 2026-02-28）不可提前抵扣本期應繳！
+    { type: "轉帳", account: "台新銀行", toAccount: "月末卡", currency: "TWD", amount: 4500, date: "2026-03-10" }
+  ];
+  const stOnClose = computeCardStatementStatus(card, txs, new Date(2026, 1, 28));
+  assert.equal(stOnClose.lastClose, "2026-02-28");
+  assert.equal(stOnClose.prevClose, "2026-01-31");
+  assert.equal(stOnClose.billed, 4500);
+  assert.equal(stOnClose.paidAfter, 0);
+  assert.equal(stOnClose.owe, 4500);
+});
+
+test("Transfer pairing preserves incoming toFee, USD cents dedup precision, and rejects malformed CSV dates", () => {
+  // 1. Incoming transfer fee must land in toFee, not overwrite outRec.fee
+  const { merged, pairedCount } = pairMozeTransfers([
+    { type: "轉出", account: "台新銀行", currency: "TWD", amount: 32000, fee: 30, date: "2026-05-01", time: "10:00", _hasExplicitTime: true, name: "換匯" },
+    { type: "轉入", account: "美金帳戶", currency: "USD", amount: 1000, fee: 5, date: "2026-05-01", time: "10:00", _hasExplicitTime: true, name: "換匯" }
+  ]);
+  assert.equal(pairedCount, 1);
+  assert.equal(merged[0].fee, 30);
+  assert.equal(merged[0].toFee, 5);
+
+  // 2. USD $10.20 vs $10.45 must NOT collide as duplicates
+  const dupRes = classifyCsvDuplicates(
+    [{ type: "支出", account: "美金卡", currency: "USD", amount: 10.45, date: "2026-05-02", name: "Coffee" }],
+    [{ id: "ex1", type: "支出", account: "美金卡", currency: "USD", amount: 10.20, date: "2026-05-02", name: "Coffee" }]
+  );
+  assert.equal(dupRes.clean.length, 1);
+  assert.equal(dupRes.suspectDups.length, 0);
+
+  // 3. Malformed CSV date is rejected cleanly into skippedRows
+  const badCsv = [
+    CSV_HEADERS.join(","),
+    toCsvLine(["現金", "TWD", "支出", "飲食", "午餐", -120, 0, 0, "異常日期", "", "not-a-date", "12:00", "", "", "", ""])
+  ].join("\n");
+  const parsed = parseMozeCsv(badCsv);
+  assert.equal(parsed.records.length, 0);
+  assert.equal(parsed.skippedRows.length, 1);
+});
+

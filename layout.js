@@ -174,13 +174,19 @@
     }
     mirrorBadge("more-draft-badge", "desk-draft-badge");
 
-    var notifWatcher = new MutationObserver(function () {
-      if ($("notif-badge") && !$("notif-badge").__deskMirrored) {
-        $("notif-badge").__deskMirrored = true;
-        mirrorBadge("notif-badge", "desk-notif-badge");
-      }
-    });
-    notifWatcher.observe(document.body, { childList: true, subtree: true });
+    if ($("notif-badge") && !$("notif-badge").__deskMirrored) {
+      $("notif-badge").__deskMirrored = true;
+      mirrorBadge("notif-badge", "desk-notif-badge");
+    } else {
+      var notifWatcher = new MutationObserver(function () {
+        if ($("notif-badge") && !$("notif-badge").__deskMirrored) {
+          $("notif-badge").__deskMirrored = true;
+          mirrorBadge("notif-badge", "desk-notif-badge");
+          notifWatcher.disconnect();
+        }
+      });
+      notifWatcher.observe(document.body, { childList: true, subtree: true });
+    }
 
     var ledgerTitle = $("txt-ledger-section-title");
     if (ledgerTitle) {
@@ -195,8 +201,9 @@
       });
     });
 
-    /* 電腦版鍵盤快捷鍵（僅在未聚焦輸入框時生效） */
+    /* 電腦版鍵盤快捷鍵（僅在未聚焦輸入框且未鎖定時生效；彈窗 Esc 由 core.js 統一處理避免雙重關閉） */
     document.addEventListener("keydown", function (e) {
+      if ($("lock-screen")) return;
       if (document.documentElement.getAttribute("data-device") !== "desktop") return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
@@ -205,15 +212,8 @@
       var typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (activeEl && activeEl.isContentEditable);
 
       if (e.key === "Escape") {
-        var openDialogs = Array.prototype.slice.call(document.querySelectorAll('[role="dialog"]:not(.hidden)'));
-        if (openDialogs.length) {
-          var topDlg = openDialogs[openDialogs.length - 1];
-          if (topDlg.id !== "onboarding-modal") {
-            topDlg.classList.add("hidden");
-            e.preventDefault();
-            return;
-          }
-        }
+        // 若有開啟中的 [role="dialog"]，交由 core.js 統一關閉最上層彈窗，避免連關兩層
+        if (document.querySelector('[role="dialog"]:not(.hidden)')) return;
         var projPage = $("project-page");
         if (projPage && !projPage.classList.contains("hidden")) {
           projPage.classList.add("hidden");

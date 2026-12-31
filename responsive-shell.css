@@ -786,3 +786,27 @@ html[data-device="desktop"] body #toast {
   left: calc(50% + 126px);
   bottom: 24px;
 }
+
+/* 卡費補水跨欄警示橫幅（多卡共扣警示與恢復隱藏列） */
+html[data-device="desktop"] #card-gap-list .card-gap-banner {
+  grid-column: 1 / -1 !important;
+}
+
+/* 窄螢幕手機手動強制切換「電腦版」時的安全防裁切保護 */
+@media (max-width: 767px) {
+  html[data-device="desktop"] #desktop-sidebar {
+    width: 184px !important;
+  }
+  html[data-device="desktop"] body #app {
+    margin-left: 184px !important;
+    width: calc(100% - 184px) !important;
+    overflow-x: auto;
+  }
+  html[data-device="desktop"] body #project-page,
+  html[data-device="desktop"] body #notif-page {
+    left: 184px !important;
+  }
+  html[data-device="desktop"] body #toast {
+    left: calc(50% + 92px);
+  }
+}

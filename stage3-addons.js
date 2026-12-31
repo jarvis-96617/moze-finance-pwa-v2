@@ -10,8 +10,8 @@ import {
   getDayDiffLocal, fmtLocalIso, normalizeOverviewArrays, round2, refreshIcons,
   getNetTxAmount, applyLockedFxToTx, detectAccountCurrency, computeSingleTxAccountDeltas,
   suggestSimilarAccountMatches, classifyCsvDuplicates, buildMozeReconciliationReport,
-  sparkQuota
-} from "./js/utils.js";
+  recomputeBalancesFromRecords, sparkQuota
+} from "./js/utils.js?v=2";
 
 const app = getApps()[0];
 const auth = getAuth(app);
@@ -317,13 +317,22 @@ function askBatchAccountMapping(suggestions, existingAccs) {
     `;
 
     document.body.appendChild(wrap);
+    let settled = false;
     const onKey = (ev) => { if (ev.key === "Escape") finish(null); };
+    const obs = new MutationObserver(() => {
+      if (wrap.classList.contains("hidden") || !wrap.isConnected) finish(null);
+    });
     const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      obs.disconnect();
       window.removeEventListener("keydown", onKey);
       wrap.remove();
       resolve(result);
     };
+    obs.observe(wrap, { attributes: true, attributeFilter: ["class"] });
     window.addEventListener("keydown", onKey);
+    wrap.addEventListener("click", (e) => { if (e.target === wrap) finish(null); });
 
     wrap.querySelector("#amap-preset-suggest").onclick = () => {
       wrap.querySelectorAll(".amap-sel").forEach(sel => { sel.value = sel.dataset.suggest || "create"; });
@@ -408,13 +417,22 @@ function askConfirmSuspectDuplicates(suspectItems) {
     `;
 
     document.body.appendChild(wrap);
+    let settled = false;
     const onKey = (ev) => { if (ev.key === "Escape") finish(null); };
+    const obs = new MutationObserver(() => {
+      if (wrap.classList.contains("hidden") || !wrap.isConnected) finish(null);
+    });
     const finish = (chosenList) => {
+      if (settled) return;
+      settled = true;
+      obs.disconnect();
       window.removeEventListener("keydown", onKey);
       wrap.remove();
       resolve(chosenList);
     };
+    obs.observe(wrap, { attributes: true, attributeFilter: ["class"] });
     window.addEventListener("keydown", onKey);
+    wrap.addEventListener("click", (e) => { if (e.target === wrap) finish(null); });
 
     wrap.querySelector("#dup-preset-suggest").onclick = () => {
       wrap.querySelectorAll(".csv-dup-chk").forEach(c => { c.checked = c.dataset.rec === "1"; });
@@ -449,21 +467,33 @@ function showMozeReconciliationModal(reconData) {
     return window.showToast("尚未有 MOZE CSV 匯入紀錄可供對帳", true);
   }
   const state = window.__FINANCE_APP__?.getState?.();
+  const months = state?.globalData?.assets?.months || [];
   const selEl = document.getElementById("select-month");
-  const mIdx = parseInt(selEl?.value || "0", 10);
-  const mLabel = selEl?.options?.[mIdx]?.text || "";
-  const ymPrefix = monthLabelToYmPrefix(mLabel);
+  const cutoffIso = normalizeIsoDate(data.asOfDate || fmtLocalIso());
+  const cutoffYm = cutoffIso ? cutoffIso.slice(0, 7) : "";
+  // 優先對齊匯入基準日所在月份（避免使用者停在歷史月份時誤拿舊月快照對帳）
+  let mIdx = cutoffYm ? months.findIndex(lbl => monthLabelToYmPrefix(lbl) === cutoffYm) : -1;
+  if (mIdx < 0) mIdx = parseInt(selEl?.value || "0", 10);
+  const mLabel = months[mIdx] || selEl?.options?.[mIdx]?.text || "";
+  const ymPrefix = monthLabelToYmPrefix(mLabel) || cutoffYm;
   const accList = state?.globalData?.assets?.accounts || [];
   const accCurMap = {};
   accList.forEach(a => { if (a?.name) accCurMap[a.name] = a.currency || detectAccountCurrency(a.name); });
   const rates = state?.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+  const myEmail = (state?.currentUser?.email || auth.currentUser?.email || "").toLowerCase();
+  const sharedPool = Array.isArray(state?.allSharedTx) ? state.allSharedTx : (state?.sharedTx || []);
+  const allRelevantTx = [
+    ...(state?.personalTx || []),
+    ...sharedPool.filter(t => myEmail && (t.payerEmail || "").toLowerCase() === myEmail)
+  ];
 
-  // 計算 VALT 當月即時餘額 = 當月期初快照 + 當月明細淨變動
+  // 計算 VALT 當月即時餘額 = 當月期初快照 + 截至基準日之當月明細淨變動（含共同帳本本人付款，與資產頁 100% 同步）
   const liveBalances = {};
   accList.forEach(a => { liveBalances[a.name] = Number(a.values?.[mIdx] || 0); });
-  (state?.personalTx || []).forEach(tx => {
+  allRelevantTx.forEach(tx => {
     const d = normalizeIsoDate(tx.date || "");
     if (!ymPrefix || !d.startsWith(ymPrefix) || tx.type === "初始金額") return;
+    if (cutoffIso && ymPrefix === cutoffYm && d > cutoffIso) return;
     const deltas = computeSingleTxAccountDeltas(tx, accCurMap, rates);
     Object.entries(deltas).forEach(([accName, delta]) => {
       liveBalances[accName] = round2((liveBalances[accName] || 0) + delta);
@@ -491,7 +521,7 @@ function showMozeReconciliationModal(reconData) {
         <div>
           <h3 class="text-base font-bold ${mismatchCount === 0 ? "text-emerald-400" : "text-amber-400"}">MOZE CSV vs VALT 逐帳戶對帳表</h3>
           <p class="text-[11px] text-slate-400 mt-0.5">
-            核對月份：${escHtml(mLabel || ymPrefix)} · ${mismatchCount === 0 ? "✓ 全部帳戶餘額 NT$ 0 誤差！" : `發現 ${mismatchCount} 個帳戶有差異，紅字標示供排查`}
+            核對月份：${escHtml(mLabel || ymPrefix)}（截至 ${escHtml(cutoffIso)}）· ${mismatchCount === 0 ? "✓ 全部帳戶餘額 NT$ 0 誤差！" : `發現 ${mismatchCount} 個帳戶有差異，紅字標示供排查`}
             ${data.futureCount ? ` · 已自動區隔 ${data.futureCount} 筆未來分期` : ""}
           </p>
         </div>
@@ -538,6 +568,7 @@ function showMozeReconciliationModal(reconData) {
 async function loadNotifyRules(uid) {
   try {
     const snap = await getDoc(doc(db, "users", uid, "settings", "preferences"));
+    sparkQuota.recordRead(1);
     if (snap.exists() && Array.isArray(snap.data().notifyRules)) {
       notifyRules = snap.data().notifyRules;
     }
@@ -546,6 +577,7 @@ async function loadNotifyRules(uid) {
 
 async function saveNotifyRules(uid) {
   await setDoc(doc(db, "users", uid, "settings", "preferences"), { notifyRules }, { merge: true });
+  sparkQuota.recordWrite(1);
 }
 
 function syncDraftBadgesUI() {
@@ -562,6 +594,7 @@ async function fetchPendingDrafts(uid) {
   try {
     const q = query(collection(db, "users", uid, "drafts"), where("status", "==", "pending"));
     const snap = await getDocs(q);
+    sparkQuota.recordRead(Math.max(1, snap.size));
     pendingDrafts = snap.docs.map(d => ({ id: d.id, ...d.data() }))
       .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
     syncDraftBadgesUI();
@@ -605,8 +638,8 @@ function renderDraftsModal() {
           <div class="text-xs text-slate-400 flex flex-wrap justify-between items-center gap-1">
             <span>${escHtml(d.parsedDate || "")} ${escHtml(d.parsedTime || "")} · 帶入：${escHtml(sug.account)} / ${escHtml(sug.mainCat)}-${escHtml(sug.subCat)}</span>
             <div class="flex gap-1.5">
-              <button data-did="${d.id}" class="btn-edit-draft px-2.5 py-1 rounded btn-primary font-semibold">標記/入帳</button>
-              <button data-did="${d.id}" class="btn-del-draft px-2.5 py-1 rounded btn-secondary text-rose-400">刪除</button>
+              <button data-did="${escHtml(d.id)}" class="btn-edit-draft px-2.5 py-1 rounded btn-primary font-semibold">標記/入帳</button>
+              <button data-did="${escHtml(d.id)}" class="btn-del-draft px-2.5 py-1 rounded btn-secondary text-rose-400">刪除</button>
             </div>
           </div>
         </div>`;
@@ -616,6 +649,7 @@ function renderDraftsModal() {
     listEl.querySelectorAll(".btn-del-draft").forEach(b => b.addEventListener("click", async () => {
       const did = b.dataset.did;
       await deleteDoc(doc(db, "users", auth.currentUser.uid, "drafts", did));
+      sparkQuota.recordDelete(1);
       pendingDrafts = pendingDrafts.filter(x => x.id !== did);
       renderDraftsModal();
       window.showToast("已刪除草稿");
@@ -982,20 +1016,17 @@ function bindCsvEvents() {
       };
       Object.entries(accountMap).forEach(([inc, m]) => { if (m.action === "skip") skippedAccSet.add(inc); });
 
-      // 依批次對應結果重映射 accBalances / curByAcc / futureByAcc / mergedRecords
-      const accBalances = {};
+      // P0-3 & P0-4：先完成帳戶重映射與略過，再統一用 recomputeBalancesFromRecords 重算帳戶基準餘額（避免跨幣別直接相加與略過轉帳污染）
+      const fxRates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+      const asOfDate = parsedCsvMeta?.asOfDate || fmtLocalIso();
       const curByAcc = {};
-      const futureByAcc = {};
-      Object.entries(rawAccBalances).forEach(([k, v]) => {
-        const mapped = renameAcc(k);
-        if (!mapped || mapped === "__SKIP__") return;
-        accBalances[mapped] = round2((accBalances[mapped] || 0) + Number(v || 0));
-        if (!curByAcc[mapped]) curByAcc[mapped] = rawCurByAcc[k] || detectAccountCurrency(mapped);
+      (state.globalData?.assets?.accounts || []).forEach(a => {
+        if (a?.name) curByAcc[a.name] = a.currency || detectAccountCurrency(a.name);
       });
-      Object.entries(rawFutureByAcc).forEach(([k, v]) => {
+      Object.entries(rawCurByAcc).forEach(([k, c]) => {
         const mapped = renameAcc(k);
         if (!mapped || mapped === "__SKIP__") return;
-        futureByAcc[mapped] = round2((futureByAcc[mapped] || 0) + Number(v || 0));
+        if (!curByAcc[mapped]) curByAcc[mapped] = c || detectAccountCurrency(mapped);
       });
 
       const baseMerged = parsedCsvMeta?.merged || pairMozeTransfers(parsedCsvRecords).merged;
@@ -1006,6 +1037,15 @@ function bindCsvEvents() {
         if (a1 === "__SKIP__" || a2 === "__SKIP__") continue;
         mappedMergedRecords.push({ ...r, account: a1, toAccount: a2 });
       }
+      const recomputed = recomputeBalancesFromRecords(mappedMergedRecords, {
+        asOfDate,
+        rates: fxRates,
+        currenciesByAcc: curByAcc
+      });
+      const accBalances = recomputed.accBalances;
+      const futureByAcc = recomputed.futureByAcc;
+      const initialAnchorsByAcc = recomputed.initialAnchorsByAcc || {};
+      const recomputedFutureCount = recomputed.futureCount || 0;
 
       if (document.getElementById("chk-csv-auto-cat").checked) {
         await setCsvProgress(12, "正在同步主類別與子類別...");
@@ -1022,10 +1062,10 @@ function bindCsvEvents() {
       }
 
       let addedCount = 0, skippedCount = 0;
+      const writtenTxs = [];
       if (document.getElementById("chk-csv-import-tx").checked) {
         await setCsvProgress(16, "正在執行 Multiset 智慧重複比對（保留同日合法多次消費）...");
         const nowIso = new Date().toISOString();
-        const fxRates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
         const nonInitial = mappedMergedRecords
           .filter(r => r.type !== "初始金額")
           .map(r => applyLockedFxToTx({
@@ -1072,21 +1112,28 @@ function bindCsvEvents() {
             await batch.commit();
             sparkQuota.recordWrite(chunk.length);
             window.__FINANCE_APP__?.upsertLocalTxBatch?.(staged, "personal", false);
+            staged.forEach(x => writtenTxs.push(x));
             addedCount += chunk.length;
           }
         }
       }
 
       const shouldRecalc = document.getElementById("chk-csv-recalc-bal").checked;
+      let anchorProtectedAccs = [];
       if (state.globalData?.assets) {
         await setCsvProgress(94, shouldRecalc ? "正在建立遺失帳戶並精準回推期初快照..." : "正在建立遺失帳戶（增量模式保留既有快照）...");
         normalizeOverviewArrays(state.globalData);
-        const monthsLen = (state.globalData.assets.months || []).length || 1;
+        const months = state.globalData.assets.months || [];
+        const monthsLen = months.length || 1;
         const selEl = document.getElementById("select-month");
-        const mIdx = parseInt(selEl?.value || "0", 10);
-        const mLabel = selEl?.options?.[mIdx]?.text || "";
-        const targetYm = monthLabelToYmPrefix(mLabel);
+        const asOfYm = asOfDate.slice(0, 7);
+        // P0-3：rebuild 模式一律對齊「基準日所在月份（當月）」，絕不因使用者停在歷史月份而誤寫過去快照！
+        let mIdx = months.findIndex(lbl => monthLabelToYmPrefix(lbl) === asOfYm);
+        if (mIdx < 0) mIdx = parseInt(selEl?.value || "0", 10);
+        const mLabel = months[mIdx] || selEl?.options?.[mIdx]?.text || "";
+        const targetYm = monthLabelToYmPrefix(mLabel) || asOfYm;
 
+        const newlyCreatedNames = new Set();
         let accCreated = 0;
         Object.keys(accBalances).forEach(accName => {
           if (!accName || ["股票代號", "股票名", "現值"].includes(accName)) return;
@@ -1105,23 +1152,80 @@ function bindCsvEvents() {
               currency: cur,
               values: Array(monthsLen).fill(0)
             });
+            newlyCreatedNames.add(accName);
             accCreated++;
           }
         });
 
+        const freshState = window.__FINANCE_APP__.getState();
+        const accCurMap = {};
+        state.globalData.assets.accounts.forEach(a => { if (a?.name) accCurMap[a.name] = a.currency || detectAccountCurrency(a.name); });
+        let overviewDirty = accCreated > 0;
+
+        const cascadeWrittenForAccs = async (txList, accFilterSet = null) => {
+          const cascadeFn = window.__FINANCE_APP__?.cascadePastMonthDelta;
+          if (!cascadeFn || !txList.length) return false;
+          const deltasByYm = new Map();
+          for (const tx of txList) {
+            const iso = normalizeIsoDate(tx.date || "");
+            if (!iso || iso.length < 7) continue;
+            const ym = iso.slice(0, 7);
+            const deltas = computeSingleTxAccountDeltas(tx, accCurMap, freshState.forexRates || fxRates);
+            Object.entries(deltas).forEach(([accName, d]) => {
+              if (accFilterSet && !accFilterSet.has(accName)) return;
+              if (Math.abs(d) < 0.005) return;
+              if (!deltasByYm.has(ym)) deltasByYm.set(ym, {});
+              deltasByYm.get(ym)[accName] = round2((deltasByYm.get(ym)[accName] || 0) + d);
+            });
+          }
+          let anyChanged = false;
+          for (const [ym, dMap] of deltasByYm.entries()) {
+            const changed = await cascadeFn(`${ym}-01`, dMap, { skipCloudSave: true });
+            if (changed) anyChanged = true;
+          }
+          return anyChanged;
+        };
+
         if (shouldRecalc && importMode === "rebuild") {
-          const freshState = window.__FINANCE_APP__.getState();
-          const accCurMap = {};
-          state.globalData.assets.accounts.forEach(a => { if (a?.name) accCurMap[a.name] = a.currency || detectAccountCurrency(a.name); });
-          const preMonthSnaps = computePreMonthSnapshots(accBalances, freshState.personalTx || [], targetYm, accCurMap, freshState.forexRates);
+          const myEmail = (freshState.currentUser?.email || auth.currentUser?.email || "").toLowerCase();
+          const sharedPool = Array.isArray(freshState.allSharedTx) ? freshState.allSharedTx : (freshState.sharedTx || []);
+          const allRelevantTx = [
+            ...(freshState.personalTx || []),
+            ...sharedPool.filter(t => myEmail && (t.payerEmail || "").toLowerCase() === myEmail)
+          ];
+          const preMonthSnaps = computePreMonthSnapshots(
+            accBalances,
+            allRelevantTx,
+            targetYm,
+            accCurMap,
+            freshState.forexRates || fxRates,
+            asOfDate
+          );
+          const protectedSet = new Set();
           state.globalData.assets.accounts.forEach(acc => {
-            if (preMonthSnaps[acc.name] !== undefined) {
-              const cur = acc.currency || "TWD";
-              acc.values[mIdx] = cur === "USD" ? round2(preMonthSnaps[acc.name]) : Math.round(preMonthSnaps[acc.name]);
+            if (preMonthSnaps[acc.name] === undefined) return;
+            const isNew = newlyCreatedNames.has(acc.name);
+            const hasAnchor = Object.prototype.hasOwnProperty.call(initialAnchorsByAcc, acc.name);
+            const prevSnap = Number(acc.values?.[mIdx] || 0);
+            // 保護既有帳戶：若 CSV 沒有「初始金額」錨點且該既有帳戶原本就有非 0 餘額，改採增量級聯避免部分匯入洗白舊資產
+            if (!isNew && !hasAnchor && Math.abs(prevSnap) > 0.01) {
+              protectedSet.add(acc.name);
+              anchorProtectedAccs.push(acc.name);
+              return;
             }
+            const cur = acc.currency || "TWD";
+            acc.values[mIdx] = cur === "USD" ? round2(preMonthSnaps[acc.name]) : Math.round(preMonthSnaps[acc.name]);
+            overviewDirty = true;
           });
+          if (protectedSet.size > 0 && writtenTxs.length > 0) {
+            if (await cascadeWrittenForAccs(writtenTxs, protectedSet)) overviewDirty = true;
+          }
+        } else if (writtenTxs.length > 0) {
+          // 增量模式：把新增的歷史月份明細變動自動級聯到後續月份期初快照
+          if (await cascadeWrittenForAccs(writtenTxs, null)) overviewDirty = true;
         }
-        if (shouldRecalc || accCreated > 0) {
+
+        if (overviewDirty) {
           await window.__FINANCE_APP__?.saveOverview?.();
         }
       }
@@ -1134,22 +1238,23 @@ function bindCsvEvents() {
 
       const reconSnapshot = {
         at: new Date().toISOString(),
-        asOfDate: parsedCsvMeta?.asOfDate || fmtLocalIso(),
+        asOfDate,
         accBalances,
         currenciesByAcc: curByAcc,
         futureByAcc,
-        futureCount: parsedCsvMeta?.futureCount || 0
+        futureCount: recomputedFutureCount
       };
       try { localStorage.setItem(LAST_MOZE_RECON_KEY, JSON.stringify(reconSnapshot)); } catch (e) {}
 
       const monthMsg = monthsAdded ? `，並補上 ${monthsAdded} 個月份` : "";
-      await setCsvProgress(100, `匯入完成：新增 ${addedCount} 筆，略過重複 ${skippedCount} 筆${monthMsg}`);
+      const protMsg = anchorProtectedAccs.length ? `（已保護 ${anchorProtectedAccs.length} 個無初始金額既有帳戶快照）` : "";
+      await setCsvProgress(100, `匯入完成：新增 ${addedCount} 筆，略過重複 ${skippedCount} 筆${monthMsg}${protMsg}`);
       window.__FINANCE_APP__.refreshView();
       setTimeout(() => {
         document.getElementById("csv-modal")?.classList.add("hidden");
         if (shouldRecalc && importMode === "rebuild") showMozeReconciliationModal(reconSnapshot);
       }, 450);
-      window.showToast(`無損匯入完成：新增 ${addedCount} 筆，略過重複 ${skippedCount} 筆${monthMsg}`);
+      window.showToast(`無損匯入完成：新增 ${addedCount} 筆，略過重複 ${skippedCount} 筆${monthMsg}${protMsg}`);
     } catch (err) {
       await setCsvProgress(0, "匯入發生錯誤：" + (err?.message || err));
       window.showToast("匯入失敗：" + (err?.message || "請檢查網路或額度後再試"), true);
@@ -1257,23 +1362,34 @@ function openSettlementWizard() {
       const exists = (state.personalTx || []).some(t => String(t.note || "").includes(marker));
       if (!exists) {
         const items = [];
+        const fxRates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+        const accCurMap = {};
+        (state.globalData?.assets?.accounts || []).forEach(a => { if (a?.name) accCurMap[a.name] = a.currency || detectAccountCurrency(a.name); });
         if (totalSal > 0) {
-          items.push({ type: "收入", account: salAcc, currency: "TWD", amount: totalSal, mainCat: "其他", subCat: "薪水", name: `${monthStr} 實發薪資`, note: marker, date: todayStr, time: "09:00", ts: Date.now(), updatedAt: now.toISOString() });
+          items.push(applyLockedFxToTx({ type: "收入", account: salAcc, currency: "TWD", amount: totalSal, fee: 0, discount: 0, mainCat: "其他", subCat: "薪水", name: `${monthStr} 實發薪資`, note: marker, date: todayStr, time: "09:00", ts: Date.now(), updatedAt: now.toISOString() }, fxRates));
           createdSummary.push(`收入：${salAcc} +NT$ ${totalSal.toLocaleString()}`);
         }
         if (mort > 0 && chosenMortTarget && chosenMortTarget !== salAcc) {
-          items.push({ type: "轉帳", account: salAcc, toAccount: chosenMortTarget, currency: "TWD", amount: mort, mainCat: "家居", subCat: "房租/房貸", name: `${monthStr} 房貸轉帳`, note: marker, date: todayStr, time: "09:05", ts: Date.now() + 1, updatedAt: now.toISOString() });
+          items.push(applyLockedFxToTx({ type: "轉帳", account: salAcc, toAccount: chosenMortTarget, currency: "TWD", amount: mort, fee: 0, discount: 0, mainCat: "家居", subCat: "房租/房貸", name: `${monthStr} 房貸轉帳`, note: marker, date: todayStr, time: "09:05", ts: Date.now() + 1, updatedAt: now.toISOString() }, fxRates));
           createdSummary.push(`轉帳：${salAcc} → ${chosenMortTarget} NT$ ${mort.toLocaleString()}`);
         }
         if (luna > 0 && chosenFundTarget && chosenFundTarget !== salAcc) {
           const petCat = state.categories?.["貓咪"] ? "貓咪" : (state.categories?.["寵物"] ? "寵物" : "其他");
           const petSub = state.categories?.[petCat]?.[0] || "專用基金";
-          items.push({ type: "轉帳", account: salAcc, toAccount: chosenFundTarget, currency: "TWD", amount: luna, mainCat: petCat, subCat: petSub, name: `${monthStr} 專用基金`, note: marker, date: todayStr, time: "09:10", ts: Date.now() + 2, updatedAt: now.toISOString() });
+          items.push(applyLockedFxToTx({ type: "轉帳", account: salAcc, toAccount: chosenFundTarget, currency: "TWD", amount: luna, fee: 0, discount: 0, mainCat: petCat, subCat: petSub, name: `${monthStr} 專用基金`, note: marker, date: todayStr, time: "09:10", ts: Date.now() + 2, updatedAt: now.toISOString() }, fxRates));
           createdSummary.push(`轉帳：${salAcc} → ${chosenFundTarget} NT$ ${luna.toLocaleString()}`);
         }
+        const netDeltas = {};
         for (const it of items) {
           const ref = await addDoc(collection(db, "users", uid, "transactions"), it);
-          window.__FINANCE_APP__?.upsertLocalTx?.({ id: ref.id, ...it }, "personal");
+          sparkQuota.recordWrite(1);
+          const rec = { id: ref.id, ...it };
+          window.__FINANCE_APP__?.upsertLocalTx?.(rec, "personal");
+          const d = computeSingleTxAccountDeltas(rec, accCurMap, fxRates);
+          Object.entries(d).forEach(([k, v]) => { netDeltas[k] = round2((netDeltas[k] || 0) + v); });
+        }
+        if (Object.keys(netDeltas).length) {
+          await window.__FINANCE_APP__?.cascadePastMonthDelta?.(todayStr, netDeltas);
         }
       } else {
         skippedDup = true;
@@ -1741,6 +1857,7 @@ function openInvoiceModal() {
         for (const tx of txs) {
           const ref = isShared ? doc(db, "sharedBooks", state.activeBookId, "transactions", tx.id) : doc(db, "users", uid, "transactions", tx.id);
           await updateDoc(ref, { invoiceNo: inv.no });
+          sparkQuota.recordWrite(1);
           tx.invoiceNo = inv.no;
           invSessionExcludedIds.delete(tx.id);
         }
@@ -1757,6 +1874,7 @@ function openInvoiceModal() {
         if (tx.invoiceNo) {
           const ref = isShared ? doc(db, "sharedBooks", state.activeBookId, "transactions", tx.id) : doc(db, "users", uid, "transactions", tx.id);
           await updateDoc(ref, { invoiceNo: "" });
+          sparkQuota.recordWrite(1);
           tx.invoiceNo = "";
         }
         invSessionExcludedIds.add(tx.id);
@@ -1937,6 +2055,7 @@ function openInvoiceModal() {
         ? collection(db, "sharedBooks", state.activeBookId, "transactions")
         : collection(db, "users", uid, "transactions");
       const todo = noCand.slice();
+      const stagedAll = [];
       for (let i = 0; i < todo.length; i += 400) {
         const chunk = todo.slice(i, i + 400);
         try {
@@ -1960,8 +2079,32 @@ function openInvoiceModal() {
           await batch.commit();
           sparkQuota.recordWrite(chunk.length);
           window.__FINANCE_APP__?.upsertLocalTxBatch?.(staged, targetBook, false);
+          staged.forEach(x => stagedAll.push(x));
           ok += chunk.length;
         } catch (err) { fail += chunk.length; }
+      }
+      // P1-5：發票補記若落於過去月份，同步級聯後續月份期初快照（只寫 1 次 overview）
+      if (stagedAll.length && window.__FINANCE_APP__?.cascadePastMonthDelta) {
+        const accCurMap = {};
+        (state.globalData?.assets?.accounts || []).forEach(a => { if (a?.name) accCurMap[a.name] = a.currency || detectAccountCurrency(a.name); });
+        const fxRates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+        const deltasByYm = new Map();
+        stagedAll.forEach(tx => {
+          const ym = normalizeIsoDate(tx.date || "").slice(0, 7);
+          if (!ym) return;
+          const d = computeSingleTxAccountDeltas(tx, accCurMap, fxRates);
+          if (!deltasByYm.has(ym)) deltasByYm.set(ym, {});
+          Object.entries(d).forEach(([k, v]) => {
+            deltasByYm.get(ym)[k] = round2((deltasByYm.get(ym)[k] || 0) + v);
+          });
+        });
+        let cascaded = false;
+        for (const [ym, dMap] of deltasByYm.entries()) {
+          if (await window.__FINANCE_APP__.cascadePastMonthDelta(`${ym}-01`, dMap, { skipCloudSave: true })) {
+            cascaded = true;
+          }
+        }
+        if (cascaded) await window.__FINANCE_APP__?.saveOverview?.();
       }
       window.__FINANCE_APP__?.refreshView?.();
       window.showToast(fail ? `已補記 ${ok} 筆，${fail} 筆失敗` : `已補記 ${ok} 筆`, !!fail);
@@ -2024,7 +2167,8 @@ function openInvoiceModal() {
 /* =====================================================================
    資料完整性健檢與無痛轉移診斷（從 MOZE / 舊版轉移專用）
    ===================================================================== */
-async function openHealthCheckModal() {
+async function openHealthCheckModal(opts = {}) {
+  const deepScan = !!(opts && opts.deepScan === true);
   let m = document.getElementById("health-check-modal");
   if (!m) {
     m = document.createElement("div");
@@ -2039,7 +2183,7 @@ async function openHealthCheckModal() {
           <button type="button" id="hc-close" aria-label="關閉視窗" class="text-slate-400 p-1">✕</button>
         </div>
         <div id="hc-body" class="modal-scroll-body space-y-3 text-xs">
-          <div class="text-slate-400 text-center py-6">正在讀取雲端完整帳務並掃描資料健康度...</div>
+          <div class="text-slate-400 text-center py-6">正在掃描資料健康度與免費額度狀態...</div>
         </div>
       </div>`;
     document.body.appendChild(m);
@@ -2048,7 +2192,7 @@ async function openHealthCheckModal() {
   }
   m.classList.remove("hidden");
   const body = m.querySelector("#hc-body");
-  body.innerHTML = `<div class="text-slate-400 text-center py-6">正在讀取全部個人明細並進行完整性與免費額度診斷...</div>`;
+  body.innerHTML = `<div class="text-slate-400 text-center py-6">${deepScan ? "正在讀取雲端全部歷史明細並進行深度健檢..." : "正在以零額外讀取模式診斷已載入帳務與免費額度..."}</div>`;
 
   const uid = auth.currentUser?.uid;
   if (!uid) {
@@ -2057,8 +2201,12 @@ async function openHealthCheckModal() {
   }
 
   try {
-    await window.__FINANCE_APP__?.ensureAllPersonalTxLoaded?.(false);
+    // P1-1 Spark 免費額度防護：預設僅掃描記憶體已載入資料（0 額外雲端讀取）；僅在用戶主動點「深度掃描全歷史」時才全庫讀取並快取
+    if (deepScan) {
+      await window.__FINANCE_APP__?.ensureAllPersonalTxLoaded?.(false);
+    }
     const state = window.__FINANCE_APP__.getState();
+    const isFullLoaded = !!state.allPersonalFetched;
     const txs = state.personalTx || [];
     const gd = state.globalData || { assets: { months: [], accounts: [] }, salary: {} };
     const months = gd.assets?.months || [];
@@ -2119,8 +2267,15 @@ async function openHealthCheckModal() {
 
     body.innerHTML = `
       <div class="p-3 rounded-2xl ${totalIssues === 0 ? "bg-emerald-500/10 border border-emerald-500/30" : "bg-amber-500/10 border border-amber-500/30"} space-y-1">
-        <div class="font-bold text-sm ${totalIssues === 0 ? "text-emerald-400" : "text-amber-400"}">${totalIssues === 0 ? "✓ 雲端帳務結構完整健康" : `偵測到 ${totalIssues} 項可自動修復的相容性問題`}</div>
-        <div class="text-[11px] text-slate-300">已掃描 ${txs.length.toLocaleString()} 筆個人明細、${accounts.length} 個帳戶、${months.length} 個月份、${(state.subscriptions || []).length} 項訂閱、${(state.loans || []).length} 筆貸款。</div>
+        <div class="flex items-center justify-between gap-2">
+          <div class="font-bold text-sm ${totalIssues === 0 ? "text-emerald-400" : "text-amber-400"}">${totalIssues === 0 ? "✓ 帳務結構完整健康" : `偵測到 ${totalIssues} 項可自動修復的相容性問題`}</div>
+          <span class="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full ${isFullLoaded ? "bg-emerald-500/20 text-emerald-300" : "bg-cyan-500/20 text-cyan-300"}">${isFullLoaded ? "全歷史已載入" : "快速模式（0 額外讀取）"}</span>
+        </div>
+        <div class="text-[11px] text-slate-300">已掃描 ${txs.length.toLocaleString()} 筆${isFullLoaded ? "完整歷史" : "已載入"}個人明細、${accounts.length} 個帳戶、${months.length} 個月份、${(state.subscriptions || []).length} 項訂閱、${(state.loans || []).length} 筆貸款。</div>
+        ${!isFullLoaded ? `<div class="pt-1 flex items-center justify-between gap-2">
+          <span class="text-[10px] text-slate-400">為節省 Firebase 每日 5 萬次免費讀取額度，預設只檢查目前載入的月份。</span>
+          <button type="button" id="hc-deep-scan" class="shrink-0 px-2.5 py-1 rounded-lg btn-secondary font-bold text-cyan-300">深度掃描全歷史</button>
+        </div>` : ""}
       </div>
 
       <div class="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/30 space-y-1.5">
@@ -2198,11 +2353,15 @@ async function openHealthCheckModal() {
       </div>
     `;
 
+    body.querySelector("#hc-deep-scan")?.addEventListener("click", () => {
+      if (!confirm("深度掃描將一次讀取雲端全部個人歷史明細並快取於本機記憶體（若歷史有 10,000 筆會消耗約 10,000 次 Spark 讀取額度）。確定執行嗎？")) return;
+      openHealthCheckModal({ deepScan: true });
+    });
     body.querySelector("#hc-open-recon")?.addEventListener("click", () => showMozeReconciliationModal(null));
     body.querySelector("#hc-export-json")?.addEventListener("click", () => {
       document.getElementById("btn-export-full-json")?.click();
     });
-    body.querySelector("#hc-rescan")?.addEventListener("click", openHealthCheckModal);
+    body.querySelector("#hc-rescan")?.addEventListener("click", () => openHealthCheckModal({ deepScan: false }));
 
     body.querySelector("#hc-fix-dates")?.addEventListener("click", async (ev) => {
       const b = ev.currentTarget; b.disabled = true; b.textContent = "修正中...";
@@ -2219,7 +2378,7 @@ async function openHealthCheckModal() {
       }
       window.__FINANCE_APP__?.refreshView?.();
       window.showToast(`已標準化 ${badDateTxs.length} 筆明細日期`);
-      openHealthCheckModal();
+      openHealthCheckModal({ deepScan: false });
     });
 
     body.querySelector("#hc-fix-arrays")?.addEventListener("click", async (ev) => {
@@ -2228,7 +2387,7 @@ async function openHealthCheckModal() {
       await window.__FINANCE_APP__?.saveOverview?.();
       window.__FINANCE_APP__?.refreshView?.();
       window.showToast("已完成月份平行陣列對齊並儲存");
-      openHealthCheckModal();
+      openHealthCheckModal({ deepScan: false });
     });
 
     body.querySelector("#hc-fix-book")?.addEventListener("click", async (ev) => {
@@ -2244,7 +2403,7 @@ async function openHealthCheckModal() {
         sparkQuota.recordWrite(chunk.length);
       }
       window.showToast(`已清理 ${leakedBookTxs.length} 筆異常欄位`);
-      openHealthCheckModal();
+      openHealthCheckModal({ deepScan: false });
     });
 
     body.querySelector("#hc-fix-orphans")?.addEventListener("click", async (ev) => {
@@ -2264,7 +2423,7 @@ async function openHealthCheckModal() {
       await window.__FINANCE_APP__?.saveOverview?.();
       window.__FINANCE_APP__?.refreshView?.();
       window.showToast(`已救回 ${orphanList.length} 個遺漏帳戶`);
-      openHealthCheckModal();
+      openHealthCheckModal({ deepScan: false });
     });
   } catch (err) {
     body.innerHTML = `<div class="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300">診斷失敗：${escHtml(err?.message || err)}</div>`;

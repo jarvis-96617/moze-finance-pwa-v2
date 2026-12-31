@@ -6,7 +6,7 @@ import {
 import {
   normalizeOverviewArrays, normalizeIsoDate, toTwd, detectAccountCurrency, refreshIcons,
   computeCardStatementStatus, sparkQuota
-} from "./js/utils.js";
+} from "./js/utils.js?v=2";
 
 const db = getFirestore(getApps()[0]);
 const $ = (id) => document.getElementById(id);
@@ -47,6 +47,7 @@ async function loadFeat() {
   featLoaded = true;
   try {
     const s = await getDoc(doc(db, "users", uid, "settings", "features"));
+    sparkQuota.recordRead(1);
     if (s.exists()) {
       feat = Object.assign({ billActual: {}, fxHistory: {}, readNotifs: {} }, s.data());
       feat.readNotifs = pruneReadNotifsMap(feat.readNotifs);
@@ -56,7 +57,10 @@ async function loadFeat() {
 async function saveFeat(patch) {
   const uid = UID(); if (!uid) return;
   Object.assign(feat, patch);
-  try { await setDoc(doc(db, "users", uid, "settings", "features"), patch, { merge: true }); } catch (e) {}
+  try {
+    await setDoc(doc(db, "users", uid, "settings", "features"), patch, { merge: true });
+    sparkQuota.recordWrite(1);
+  } catch (e) {}
 }
 
 /* ---------- 信用卡帳單週期（個人 + 自己代墊之共同帳本，嚴格以結帳日 L 後繳款抵扣本期帳單） ---------- */
@@ -72,8 +76,8 @@ function txDelta(t, card, rates) {
   }
   if (t.toAccount === card && t.type === "轉帳") {
     const payAmt = Number(t.toAmount) > 0
-      ? toTwd(Number(t.toAmount), t.toCurrency || detectAccountCurrency(card), rates)
-      : inn;
+      ? toTwd(Math.max(0, Number(t.toAmount) - Math.abs(Number(t.toFee || 0))), t.toCurrency || detectAccountCurrency(card), rates)
+      : Math.max(0, inn - toTwd(Math.abs(Number(t.toFee || 0)), cur, rates));
     return { spend: 0, pay: payAmt };
   }
   return { spend: 0, pay: 0 };
@@ -83,15 +87,17 @@ const effDate = (t) => parseD(t.postDate || t.date);
 function getCombinedMyCardTxs() {
   const st = S();
   const myEmail = String(st.currentUser?.email || "").trim().toLowerCase();
-  const list = [...(st.personalTx || [])];
-  const seen = new Set(list.map(t => t?.id).filter(Boolean));
+  const list = (st.personalTx || []).map((t) => ({ ...t, _book: "personal" }));
+  const seen = new Set(list.map(t => t?.id ? `personal:${t.id}` : "").filter(Boolean));
   const sharedPool = Array.isArray(st.allSharedTx) ? st.allSharedTx : (st.sharedTx || []);
   sharedPool.forEach((t) => {
-    if (!t || (t.id && seen.has(t.id))) return;
+    const bookId = t?._book || st.activeBookId || "shared";
+    const key = t?.id ? `${bookId}:${t.id}` : "";
+    if (!t || (key && seen.has(key))) return;
     const pe = String(t.payerEmail || "").trim().toLowerCase();
     if (myEmail && pe && pe !== myEmail) return;
-    if (t.id) seen.add(t.id);
-    list.push(t);
+    if (key) seen.add(key);
+    list.push({ ...t, _book: bookId });
   });
   return list;
 }
@@ -114,9 +120,10 @@ function cardStatus(acc) {
     const e = effDate(t); if (!e) return;
     const d = txDelta(t, acc.name, rates);
     if (!d.spend && !d.pay) return;
-    if (e > L) {
+    // P1-2：未出帳明細亦嚴格截止至今日 T，不把未來分期與未來預繳混入本期未出帳清單
+    if (e > L && e <= T) {
       items.push({ t, cycle: "unbilled", d });
-    } else if (e > P) {
+    } else if (e > P && e <= L) {
       // 結帳日 L 之前繳交的是「上一期」帳單，不計入本期 payAfter
       if (d.spend) items.push({ t, cycle: "billed", d: { spend: d.spend, pay: 0 } });
     }
@@ -169,6 +176,10 @@ function openCardSettings(name) {
 
 const loadedMonths = new Set();
 async function ensureCardMonths() {
+  // P1-1：若用戶沒有設定任何含結帳日的信用卡，略過 3 個月跨帳本預載以節省 Spark 免費額度
+  const hasConfiguredCards = (S().globalData?.assets?.accounts || [])
+    .some((a) => a.category === "信用卡" && (a.closingDay || a.card?.closingDay) && !a.archived && !(S().hiddenAccounts || []).includes(a.name));
+  if (!hasConfiguredCards) return;
   const T = today0(); const need = [];
   for (let k = 0; k < 3; k++) { const d = new Date(T.getFullYear(), T.getMonth() - k, 1); need.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`); }
   for (const m of need) {
@@ -193,6 +204,7 @@ async function loadProxies(force) {
   const uid = UID(); if (!uid || (proxiesLoaded && !force)) return;
   try {
     const snap = await getDocs(collection(db, "users", uid, "proxies"));
+    sparkQuota.recordRead(Math.max(1, snap.size));
     proxies = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => String(a.date).localeCompare(String(b.date)));
     proxiesLoaded = true;
   } catch (e) {}
@@ -212,6 +224,7 @@ async function addTx(p) {
     proxyId: p.proxyId || "", proxyFor: p.who || "", updatedAt: now.toISOString()
   };
   const ref = await addDoc(collection(db, "users", uid, "transactions"), payload);
+  sparkQuota.recordWrite(1);
   window.__FINANCE_APP__?.upsertLocalTx?.({ id: ref.id, ...payload }, "personal");
   return ref.id;
 }
@@ -221,6 +234,7 @@ async function createProxy({ who, amount, account, note }) {
   const txId = await addTx({ type: "轉出", account, amount, name: `代付 ${who}${note ? "・" + note : ""}`, proxyId: pref.id, who });
   const rec = { who, amount, account, note: note || "", date: isoOf(new Date()), txId, repayments: [], createdAt: new Date().toISOString() };
   await setDoc(pref, rec);
+  sparkQuota.recordWrite(1);
   proxies.push({ id: pref.id, ...rec });
 }
 async function repay(selected, total, account) {
@@ -231,6 +245,7 @@ async function repay(selected, total, account) {
     const txId = await addTx({ type: "轉入", account, amount: take, name: `${p.who} 還款`, proxyId: p.id, who: p.who });
     p.repayments = [...(p.repayments || []), { amount: take, date: isoOf(new Date()), account, txId }];
     await updateDoc(doc(db, "users", uid, "proxies", p.id), { repayments: p.repayments });
+    sparkQuota.recordWrite(1);
     left -= take;
   }
 }
@@ -415,13 +430,13 @@ function renderNotifPage() {
       const nid = `recv:${p.id}:${proxyRemain(p)}`;
       const isRead = isNotifRead(nid);
       return `<div class="py-2.5 border-b flex items-center justify-between gap-2 ${isRead ? "opacity-65" : ""}">
-        <button type="button" data-proxy="${p.id}" class="min-w-0 flex-1 text-left">
+        <button type="button" data-proxy="${esc(p.id)}" class="min-w-0 flex-1 text-left">
           <div class="font-bold truncate">${esc(p.who)}</div>
           <div class="text-[11px] text-slate-400">${esc(p.date)}${p.note ? "・" + esc(p.note) : ""}${proxyPaid(p) ? "・已還 " + money(proxyPaid(p)) : ""}</div>
         </button>
         <div class="flex items-center gap-2 shrink-0">
           ${readChipHtml(nid)}
-          <button type="button" data-proxy="${p.id}" class="font-bold" style="color:var(--green)">${money(proxyRemain(p))}</button>
+          <button type="button" data-proxy="${esc(p.id)}" class="font-bold" style="color:var(--green)">${money(proxyRemain(p))}</button>
         </div>
       </div>`;
     }).join("") : `<div class="text-xs text-slate-400 py-3">目前沒有未收回的代付。</div>`;
@@ -495,12 +510,15 @@ function openRepay(preId) {
   if (!open.length) return window.showToast("目前沒有未收回的代付");
   const m = openSheet(`${sheetHead("代付還款")}
     <p class="text-xs text-slate-400">勾選要沖銷的項目；金額可小於合計（部分還款，由舊到新沖銷）。還款會把錢加回所選帳戶，不計入收入。</p>
-    <div id="rp-list">${open.map((p) => `<label class="flex items-center gap-2 py-2 border-b"><input type="checkbox" data-id="${p.id}" ${p.id === preId || !preId ? "checked" : ""}><span class="flex-1 min-w-0 truncate">${esc(p.who)}・${esc(p.date)}${p.note ? "・" + esc(p.note) : ""}</span><b>${money(proxyRemain(p))}</b></label>`).join("")}</div>
+    <div id="rp-list">${open.map((p) => `<label class="flex items-center gap-2 py-2 border-b"><input type="checkbox" data-id="${esc(p.id)}" ${p.id === preId || !preId ? "checked" : ""}><span class="flex-1 min-w-0 truncate">${esc(p.who)}・${esc(p.date)}${p.note ? "・" + esc(p.note) : ""}</span><b>${money(proxyRemain(p))}</b></label>`).join("")}</div>
     <label class="block"><span class="text-slate-400">還款金額</span><input id="rp-amt" type="number" inputmode="decimal" class="w-full p-2 mt-1"></label>
     <label class="block"><span class="text-slate-400">收款帳戶（預設為原扣款帳戶）</span><select id="rp-acc" class="w-full p-2 mt-1"></select></label>
     <button type="button" id="rp-ok" class="w-full py-2.5 rounded-xl btn-primary font-bold">確認還款</button>`, (m) => {
     bindClose(m);
-    const sel = () => open.filter((p) => m.querySelector(`[data-id="${p.id}"]`)?.checked);
+    const sel = () => {
+      const checkedIds = new Set(Array.from(m.querySelectorAll("#rp-list input[type=checkbox]:checked")).map((el) => el.dataset.id));
+      return open.filter((p) => checkedIds.has(p.id));
+    };
     const sync = () => {
       const s = sel(); m.querySelector("#rp-amt").value = s.reduce((t, p) => t + proxyRemain(p), 0) || "";
       m.querySelector("#rp-acc").innerHTML = accountOptions(s[0]?.account);
@@ -521,7 +539,7 @@ function openCardDetail(name) {
   const c = allCards().find((x) => x.acc.name === name); if (!c) return;
   const fmt = (d) => (d ? isoOf(d) : "—");
   const rows = c.items.sort((a, b) => String(b.t.date).localeCompare(String(a.t.date))).slice(0, 80).map((i) =>
-    `<div class="py-1.5 border-b flex items-center justify-between gap-2 text-xs"><div class="min-w-0"><div class="truncate font-semibold">${esc(i.t.name || i.t.mainCat || i.t.type)}</div><div class="text-slate-400">${esc(i.t.date)}${i.t.postDate ? " → 入帳 " + esc(i.t.postDate) : ""}・${i.cycle === "billed" ? "已出帳" : "未出帳"}</div></div><div class="flex items-center gap-2 shrink-0"><b>${i.d.pay ? "繳 " + money(i.d.pay) : money(i.d.spend)}</b><button type="button" data-post="${i.t.id}" class="px-1.5 py-0.5 rounded-md btn-secondary text-[10px] font-bold">入帳日</button></div></div>`).join("");
+    `<div class="py-1.5 border-b flex items-center justify-between gap-2 text-xs"><div class="min-w-0"><div class="truncate font-semibold">${esc(i.t.name || i.t.mainCat || i.t.type)}</div><div class="text-slate-400">${esc(i.t.date)}${i.t.postDate ? " → 入帳 " + esc(i.t.postDate) : ""}・${i.cycle === "billed" ? "已出帳" : "未出帳"}</div></div><div class="flex items-center gap-2 shrink-0"><b>${i.d.pay ? "繳 " + money(i.d.pay) : money(i.d.spend)}</b><button type="button" data-post="${esc(i.t.id)}" data-book="${esc(i.t._book || "personal")}" class="px-1.5 py-0.5 rounded-md btn-secondary text-[10px] font-bold">入帳日</button></div></div>`).join("");
   const hasActual = c.actual !== undefined && c.actual !== null && c.actual !== "";
   const diff = hasActual ? Number(c.actual) - c.billedSpend : null;
   openSheet(`${sheetHead(esc(name))}
@@ -545,7 +563,9 @@ function openCardDetail(name) {
     m.querySelectorAll("[data-post]").forEach((b) => b.addEventListener("click", async () => {
       const uid = UID();
       if (!uid) return window.showToast("目前為離線模式，請連網登入後修改", true);
-      const t = (S().personalTx || []).find((x) => x.id === b.dataset.post); if (!t) return;
+      const targetBook = b.dataset.book || "personal";
+      const t = getCombinedMyCardTxs().find((x) => x.id === b.dataset.post && (x._book || "personal") === targetBook);
+      if (!t) return;
       const v = prompt("輸入實際入帳日（YYYY-MM-DD），留空代表恢復為消費日：", t.postDate || t.date || "");
       if (v === null) return;
       const trimmed = v.trim();
@@ -553,8 +573,14 @@ function openCardDetail(name) {
       if (!ok) return window.showToast("日期格式錯誤", true);
       const norm = trimmed ? normalizeIsoDate(trimmed) : "";
       try {
-        await updateDoc(doc(db, "users", uid, "transactions", t.id), { postDate: norm });
-        window.__FINANCE_APP__?.upsertLocalTx?.({ ...t, postDate: norm }, "personal");
+        const ref = targetBook !== "personal"
+          ? doc(db, "sharedBooks", targetBook, "transactions", t.id)
+          : doc(db, "users", uid, "transactions", t.id);
+        await updateDoc(ref, { postDate: norm });
+        sparkQuota.recordWrite(1);
+        const cleanTx = { ...t, postDate: norm };
+        delete cleanTx._book;
+        window.__FINANCE_APP__?.upsertLocalTx?.(cleanTx, targetBook);
         openCardDetail(name);
       } catch (e) { window.showToast("更新失敗", true); }
     }));
@@ -618,6 +644,8 @@ function openRestore() {
         const sharedCount = bundle.sharedBooksTransactions
           ? Object.values(bundle.sharedBooksTransactions).reduce((s, arr) => s + (Array.isArray(arr) ? arr.length : 0), 0)
           : (Array.isArray(bundle.activeSharedTransactions) ? bundle.activeSharedTransactions.length : 0);
+        const proxyCount = (bundle.extras?.proxies || []).length;
+        const estWrites = bundle.personalTransactions.length + sharedCount + proxyCount + 3;
         const isV1Shared = !bundle.sharedBooksTransactions && Array.isArray(bundle.activeSharedTransactions) && bundle.activeSharedTransactions.length > 0;
         const activeBook = S().activeBookId;
         m.querySelector("#rs-info").innerHTML = `
@@ -625,7 +653,9 @@ function openRestore() {
             <div>版本：<b>v${esc(bundle.schemaVersion || 1)}</b> · 備份時間：${esc(bundle.exportedAt || "未知")}</div>
             <div>個人明細：<b>${bundle.personalTransactions.length}</b> 筆 · 共同帳本明細：<b>${sharedCount}</b> 筆</div>
             <div>帳戶：<b>${(bundle.overview?.assets?.accounts || []).length}</b> 個 · 月份：<b>${(bundle.overview?.assets?.months || []).length}</b> 個</div>
-            <div>訂閱：<b>${(pr.subscriptions || []).length}</b> 項 · 貸款：<b>${(pr.loans || []).length}</b> 筆 · 代付：<b>${(bundle.extras?.proxies || []).length}</b> 筆</div>
+            <div>訂閱：<b>${(pr.subscriptions || []).length}</b> 項 · 貸款：<b>${(pr.loans || []).length}</b> 筆 · 代付：<b>${proxyCount}</b> 筆</div>
+            <div class="text-[11px] ${estWrites > 15000 ? "text-rose-400 font-bold" : "text-slate-400"}">預計寫入雲端約 <b>${estWrites.toLocaleString()}</b> 筆（Firebase Spark 免費每日上限 20,000 寫入）</div>
+            ${estWrites > 15000 ? `<div class="p-2 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 text-[11px] font-bold">⚠ 此備份超過 15,000 筆寫入，單日完整還原可能觸及免費方案每日 20,000 寫入上限；若中途失敗，隔日免費額度重置後可再次匯入同一份備份續傳（以原 ID 覆寫不會重複）。</div>` : ""}
             ${isV1Shared ? `<div class="text-amber-300 pt-1">ℹ 此為 v1 備份的舊格式共同帳本明細${activeBook && activeBook !== "personal" ? `，將自動寫回目前選中的共同帳本` : `（請先切換到目標共同帳本再還原，或僅還原個人資料）`}。</div>` : ""}
           </div>`;
         m.querySelector("#rs-ok").disabled = false;
@@ -633,7 +663,16 @@ function openRestore() {
     });
     m.querySelector("#rs-ok").addEventListener("click", async (ev) => {
       const uid = UID();
-      if (!bundle || !uid || !confirm("確定要還原此 JSON 備份？這會將備份內容完整寫回雲端。")) return;
+      if (!bundle || !uid) return;
+      const sharedCnt = bundle.sharedBooksTransactions
+        ? Object.values(bundle.sharedBooksTransactions).reduce((s, arr) => s + (Array.isArray(arr) ? arr.length : 0), 0)
+        : (Array.isArray(bundle.activeSharedTransactions) ? bundle.activeSharedTransactions.length : 0);
+      const totalWrites = bundle.personalTransactions.length + sharedCnt + (bundle.extras?.proxies || []).length + 3;
+      if (totalWrites > 15000) {
+        if (!confirm(`⚠ 免費額度警示：此備份預計寫入 ${totalWrites.toLocaleString()} 筆文件，接近或超過 Firebase Spark 免費版每日 20,000 寫入上限。\n\n若單日超過上限會回傳 quota exceeded，隔日可再匯入同份 JSON 續傳（不會重複）。仍要繼續還原嗎？`)) return;
+      } else if (!confirm("確定要還原此 JSON 備份？這會將備份內容完整寫回雲端。")) {
+        return;
+      }
       ev.target.disabled = true; const info = m.querySelector("#rs-info");
       try {
         const txs = bundle.personalTransactions; let done = 0;
@@ -687,6 +726,9 @@ function openRestore() {
         }
         if (bundle.overview && typeof bundle.overview === "object") {
           const safeOverview = normalizeOverviewArrays(JSON.parse(JSON.stringify(bundle.overview)));
+          const curRev = Number(S().globalData?._rev || 0);
+          safeOverview._rev = Math.max(curRev, Number(safeOverview._rev || 0)) + 1;
+          safeOverview.updatedAt = new Date().toISOString();
           await setDoc(doc(db, "users", uid, "overview", "latest"), safeOverview, { merge: true });
           sparkQuota.recordWrite(1);
         }
@@ -733,6 +775,7 @@ async function hashPin(pin, salt) {
 }
 let lockedNow = false, hiddenAt = 0, lockTick = null;
 function setAppHiddenForLock(hide) {
+  document.documentElement.classList.toggle("app-locked", !!hide);
   const appEl = $("app");
   if (appEl) appEl.style.visibility = hide ? "hidden" : "";
 }
@@ -743,8 +786,10 @@ function showLock() {
   if (!el) {
     el = document.createElement("div");
     el.id = "lock-screen";
-    el.setAttribute("role", "dialog");
+    // P0-2：不使用 role="dialog"，改用 data-lock-overlay="1"，確保背景點擊／下滑手勢／Esc 永遠無法隱藏解鎖畫面造成軟磚
+    el.dataset.lockOverlay = "1";
     el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-label", "App 鎖定驗證");
     el.className = "fixed inset-0 z-[200] flex flex-col items-center justify-center gap-5 p-6";
     el.style.background = "var(--bg)";
     document.body.appendChild(el);
@@ -862,7 +907,10 @@ async function recordFx() {
   const snap = {}; ["JPY", "KRW", "USD"].forEach((k) => { if (Number(r[k]) > 0) snap[k] = Number(Number(r[k]).toFixed(5)); });
   if (!Object.keys(snap).length) return;
   feat.fxHistory = { ...(feat.fxHistory || {}), [d]: snap };
-  try { await setDoc(doc(db, "users", uid, "settings", "features"), { fxHistory: { [d]: snap } }, { merge: true }); } catch (e) {}
+  try {
+    await setDoc(doc(db, "users", uid, "settings", "features"), { fxHistory: { [d]: snap } }, { merge: true });
+    sparkQuota.recordWrite(1);
+  } catch (e) {}
 }
 function openFxHistory(cur = "JPY") {
   const h = feat.fxHistory || {}; const days = Object.keys(h).filter((d) => h[d][cur]).sort().slice(-120);
@@ -871,10 +919,10 @@ function openFxHistory(cur = "JPY") {
     const v = days.map((d) => h[d][cur]); const mn = Math.min(...v), mx = Math.max(...v), rg = mx - mn || mx * 0.01;
     const W = 320, H = 140, pts = v.map((y, i) => `${(i / (v.length - 1)) * W},${H - ((y - mn) / rg) * (H - 16) - 8}`).join(" ");
     chart = `<svg viewBox="0 0 ${W} ${H}" class="w-full" style="height:150px"><polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="2"/></svg>
-      <div class="flex justify-between text-[11px] text-slate-400"><span>${days[0]}</span><span>${days[days.length - 1]}</span></div>
-      <div class="text-xs">最低 ${mn} ／ 最高 ${mx} ／ 最新 <b>${v[v.length - 1]}</b>（1 ${cur} 約 NT$）</div>`;
+      <div class="flex justify-between text-[11px] text-slate-400"><span>${esc(days[0])}</span><span>${esc(days[days.length - 1])}</span></div>
+      <div class="text-xs">最低 ${mn} ／ 最高 ${mx} ／ 最新 <b>${v[v.length - 1]}</b>（1 ${esc(cur)} 約 NT$）</div>`;
   }
-  openSheet(`${sheetHead("匯率歷史（對台幣）")}<div class="flex gap-2">${["JPY", "KRW", "USD"].map((c) => `<button data-c="${c}" class="px-3 py-1 rounded-full text-xs font-bold ${c === cur ? "btn-primary" : "btn-secondary"}">${c}</button>`).join("")}</div>${chart}`, (m) => {
+  openSheet(`${sheetHead("匯率歷史（對台幣）")}<div class="flex gap-2">${["JPY", "KRW", "USD"].map((c) => `<button data-c="${esc(c)}" class="px-3 py-1 rounded-full text-xs font-bold ${c === cur ? "btn-primary" : "btn-secondary"}">${esc(c)}</button>`).join("")}</div>${chart}`, (m) => {
     bindClose(m); m.querySelectorAll("[data-c]").forEach((b) => b.addEventListener("click", () => openFxHistory(b.dataset.c)));
   });
 }
@@ -898,6 +946,7 @@ async function enablePush() {
   const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64(vapid()) });
   const json = sub.toJSON(); const key = btoa(json.endpoint).replace(/[^A-Za-z0-9]/g, "").slice(-32);
   await setDoc(doc(db, "users", uid, "push", "subs"), { subs: { [key]: json }, updatedAt: new Date().toISOString() }, { merge: true });
+  sparkQuota.recordWrite(1);
   window.showToast("已開啟手機推播"); syncPushPlan(true);
 }
 let planTimer = null;
@@ -925,7 +974,10 @@ function syncPushPlan(now) {
     const sig = JSON.stringify(items);
     if (!now && sig === lastPushPlanSig) return;
     lastPushPlanSig = sig;
-    try { await setDoc(doc(db, "users", uid, "push", "plan"), { items, updatedAt: new Date().toISOString() }); } catch (e) {}
+    try {
+      await setDoc(doc(db, "users", uid, "push", "plan"), { items, updatedAt: new Date().toISOString() });
+      sparkQuota.recordWrite(1);
+    } catch (e) {}
   }, now ? 200 : 4000);
 }
 

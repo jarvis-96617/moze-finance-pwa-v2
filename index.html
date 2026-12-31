@@ -16,8 +16,10 @@
   <link rel="icon" type="image/png" href="icon-192x192.png">
   <link rel="apple-touch-icon" href="icon-192x192.png">
 
+  <style>html.app-locked #app { visibility: hidden !important; }</style>
   <script>
     (function () {
+      try { if (localStorage.getItem('appLockV1')) document.documentElement.classList.add('app-locked'); } catch (e) {}
       var KEY = 'themeMode', mq = window.matchMedia('(prefers-color-scheme: dark)');
       function mode() { try { return localStorage.getItem(KEY) || 'auto'; } catch (e) { return 'auto'; } }
       function sysDark() { try { return window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) { return mq.matches; } }
@@ -136,7 +138,7 @@
     })();
   </script>
   <script src="themes.js?v=1"></script>
-  <script src="layout.js?v=3" defer></script>
+  <script src="layout.js?v=4" defer></script>
   <script src="push-config.js?v=1"></script>
   <link rel="stylesheet" href="tailwind.css?v=1">
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" defer></script>
@@ -375,7 +377,7 @@
   </style>
   <link rel="stylesheet" href="modern-theme.css?v=25">
   <link rel="stylesheet" href="themes.css?v=3">
-  <link rel="stylesheet" href="responsive-shell.css?v=2">
+  <link rel="stylesheet" href="responsive-shell.css?v=3">
 </head>
 <body class="min-h-screen flex flex-col justify-between">
 
@@ -1446,7 +1448,7 @@
     </div>
   </div>
 
-  <script type="module" src="./js/core.js?v=4"></script>
+  <script type="module" src="./js/core.js?v=5"></script>
 
   <!-- 未設定 Gemini API Key 說明與快速填入彈窗 -->
   <div id="cat-ai-key-modal" role="dialog" aria-modal="true" class="hidden fixed inset-0 z-[65] bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -1596,8 +1598,16 @@
   <script>
     /* ---- 所有底部彈窗：往下拖曳即可關閉 ---- */
     (function () {
+      var NO_BACKDROP_CLOSE = {
+        'qe-modal': 1,
+        'onboarding-modal': 1,
+        'lock-screen': 1,
+        'csv-acc-map-modal': 1,
+        'csv-dup-confirm-modal': 1
+      };
       function attach(ov) {
         if (ov.__sw) return;
+        if (NO_BACKDROP_CLOSE[ov.id] || ov.dataset.lockOverlay === '1') return;
         var card = ov.querySelector('.modal-sheet, .qe-sheet');
         if (!card) return;
         ov.__sw = true;
@@ -1661,7 +1671,6 @@
         e.preventDefault();
       }, { passive: false });
 
-      var NO_BACKDROP_CLOSE = { 'qe-modal': 1, 'onboarding-modal': 1 };
       function attachBackdrop(ov) {
         if (ov.__bd) return;
         ov.__bd = true;
@@ -1671,7 +1680,7 @@
         ov.addEventListener('pointerdown', function (e) { down = e.target; }, true);
         ov.addEventListener('click', function (e) {
           if (e.target !== ov || down !== ov) return;
-          if (NO_BACKDROP_CLOSE[ov.id]) return;
+          if (NO_BACKDROP_CLOSE[ov.id] || ov.dataset.lockOverlay === '1') return;
           if (ov.dataset.userDirty === '1') {
             if (window.showToast) window.showToast('有尚未儲存的內容，請按右上角 ✕ 關閉', true);
             return;
@@ -1871,8 +1880,8 @@
       }, true);
     })();
   </script>
-  <script type="module" src="./stage3-addons.js?v=43"></script>
-  <script type="module" src="./quick-entry.js?v=44"></script>
-  <script type="module" src="./features.js?v=7"></script>
+  <script type="module" src="./stage3-addons.js?v=44"></script>
+  <script type="module" src="./quick-entry.js?v=45"></script>
+  <script type="module" src="./features.js?v=8"></script>
 </body>
 </html>

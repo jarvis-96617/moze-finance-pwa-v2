@@ -1,19 +1,19 @@
 const CACHE_PREFIX = "finance-pwa-v2-";
-const CACHE_NAME = CACHE_PREFIX + "3";
+const CACHE_NAME = CACHE_PREFIX + "4";
 const CDN_CACHE = "finance-cdn-v2";
 const CORE_ASSETS = [
   "./index.html",
   "./manifest.json",
-  "./js/utils.js",
-  "./js/core.js?v=4",
-  "./quick-entry.js?v=44",
-  "./stage3-addons.js?v=43",
-  "./features.js?v=7",
+  "./js/utils.js?v=2",
+  "./js/core.js?v=5",
+  "./quick-entry.js?v=45",
+  "./stage3-addons.js?v=44",
+  "./features.js?v=8",
   "./modern-theme.css?v=25",
   "./themes.css?v=3",
-  "./responsive-shell.css?v=2",
+  "./responsive-shell.css?v=3",
   "./themes.js?v=1",
-  "./layout.js?v=3",
+  "./layout.js?v=4",
   "./push-config.js?v=1",
   "./tailwind.css?v=1",
   "./icon-192x192.png",
@@ -101,6 +101,27 @@ self.addEventListener("fetch", (event) => {
     const key = isNav ? NAV_KEY : req;
     event.respondWith((async () => {
       const cache = await caches.open(CACHE_NAME);
+      // P2-2：HTML 導覽改用 Network-First（2.5 秒逾時回退快取），避免發版瞬間舊 index.html 混載新模組造成版本錯位
+      if (isNav) {
+        try {
+          const netRes = await Promise.race([
+            fetch(req, { cache: "no-cache" }).then((res) => {
+              if (!res || !res.ok) throw new Error("bad-nav");
+              cache.put(NAV_KEY, res.clone());
+              return res;
+            }),
+            new Promise((_, rej) => setTimeout(() => rej(new Error("nav-timeout")), 2500))
+          ]);
+          return netRes;
+        } catch (e) {
+          const navFallback = await cache.match(NAV_KEY);
+          if (navFallback) return navFallback;
+          const anyNav = await caches.match(NAV_KEY);
+          if (anyNav) return anyNav;
+          return Response.error();
+        }
+      }
+
       const hit = await cache.match(key);
       const update = fetch(req).then((res) => {
         if (res && res.ok) cache.put(key, res.clone());
@@ -116,11 +137,6 @@ self.addEventListener("fetch", (event) => {
       } catch (e) {
         const matched = await caches.match(req, { ignoreSearch: true });
         if (matched) return matched;
-        // 僅在 HTML 頁面導覽時回退 index.html，絕不對 .js/.css 資產回傳 HTML 造成模組載入失敗
-        if (isNav) {
-          const navFallback = await cache.match(NAV_KEY);
-          if (navFallback) return navFallback;
-        }
         return Response.error();
       }
     })());

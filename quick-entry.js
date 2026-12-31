@@ -7,8 +7,9 @@ import {
   PhotoDB, toTwd, convertCurrency, isTransferOrAdvance as isTransferOrAdvanceShared,
   getNetTxAmount, normalizeIsoDate as normalizeIsoDateShared, round2, refreshIcons,
   evaluateSafeMath, applyLockedFxToTx, txToTwdLocked, computeSingleTxAccountDeltas,
-  computeAggregatedCardGaps, findDuplicateGroupsFast, sparkQuota
-} from "./js/utils.js";
+  computeAggregatedCardGaps, findDuplicateGroupsFast, sparkQuota,
+  fmtLocalIso, computeCardStatementStatus
+} from "./js/utils.js?v=2";
 
 const app = getApps()[0];
 const auth = getAuth(app);
@@ -229,10 +230,13 @@ async function generateMorandiCircleIconWithGemini(labelName, mainCat = "", subC
 
   let lastErrMsg = "";
   for (const modelName of freeModels) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
     const res = await fetch(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey
+      },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: { temperature: 0.4, maxOutputTokens: 1024 }
@@ -828,6 +832,7 @@ let recentCats = [];
 let lastCatAccMap = {};
 
 let ledgerViewMode = "day";
+let monthListLimit = 120;
 let calendarExpanded = false;
 let selectedIsoDay = formatIsoDate(new Date());
 
@@ -841,13 +846,22 @@ function buildAccCurMapFromState(state) {
 
 // 離線安全寫入：若裝置離線或 Firestore ACK 暫時阻塞，不讓 UI 卡死（IndexedDB 持久化佇列會在連網後同步）
 function offlineSafeWrite(promise, timeoutMs = 4500) {
+  let settledByRace = false;
+  const guarded = Promise.resolve(promise).catch(err => {
+    console.error("Background Firestore write failed:", err);
+    if (settledByRace) {
+      window.showToast?.("背景雲端同步失敗：" + (err?.message || "請檢查網路、權限或 Spark 每日寫入額度"), true);
+      return;
+    }
+    throw err;
+  });
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    promise.catch(() => {});
+    settledByRace = true;
     return Promise.resolve({ queuedOffline: true });
   }
   return Promise.race([
-    promise.then(() => ({ queuedOffline: false })),
-    new Promise(resolve => setTimeout(() => resolve({ queuedOffline: true }), timeoutMs))
+    guarded.then(() => { settledByRace = true; return { queuedOffline: false }; }),
+    new Promise(resolve => setTimeout(() => { settledByRace = true; resolve({ queuedOffline: true }); }, timeoutMs))
   ]);
 }
 
@@ -884,13 +898,19 @@ async function cascadeTxDeltaDiff(oldTx, newTx, state, bookId) {
     if (Object.keys(net).length) await cascadeFn(newTx.date, net);
     return;
   }
-  if (oldYm && Object.keys(oldDeltas).length) {
+  const hasOld = !!(oldYm && Object.keys(oldDeltas).length);
+  const hasNew = !!(newYm && Object.keys(newDeltas).length);
+  if (hasOld) {
     const neg = {};
     Object.entries(oldDeltas).forEach(([k, v]) => { if (Math.abs(v) >= 0.005) neg[k] = round2(-v); });
-    if (Object.keys(neg).length) await cascadeFn(oldTx.date, neg);
+    if (Object.keys(neg).length) {
+      await cascadeFn(oldTx.date, neg, hasNew ? { skipCloudSave: true } : {});
+    }
   }
-  if (newYm && Object.keys(newDeltas).length) {
+  if (hasNew) {
     await cascadeFn(newTx.date, newDeltas);
+  } else if (hasOld) {
+    // 單邊已被上面的 cascadeFn 存過；若 neg 為空則不需再存
   }
 }
 
@@ -933,10 +953,7 @@ function formatIsoDate(d = new Date()) {
 }
 
 function normalizeIsoDate(dateStr) {
-  if (!dateStr) return "";
-  const parts = String(dateStr).replace(/\//g, "-").split("-");
-  if (parts.length !== 3) return String(dateStr);
-  return `${parts[0]}-${parts[1].padStart(2, "0")}-${parts[2].padStart(2, "0")}`;
+  return normalizeIsoDateShared(dateStr);
 }
 
 function detectCurrencyByAccount(accName = "") {
@@ -993,12 +1010,9 @@ function parseYmKeyFromLabel(monthStr) {
 }
 
 function parseYmKeyFromDateStr(dateStr) {
-  const parts = String(dateStr || "").replace(/-/g, "/").split("/");
-  if (parts.length < 2) return "";
-  const y = parseInt(parts[0], 10);
-  const m = parseInt(parts[1], 10);
-  if (isNaN(y) || isNaN(m)) return "";
-  return `${y}/${String(m).padStart(2, "0")}`;
+  const iso = normalizeIsoDateShared(dateStr);
+  if (!iso || iso.length < 7) return "";
+  return `${iso.slice(0, 4)}/${iso.slice(5, 7)}`;
 }
 
 function txToTimestamp(tx) {
@@ -1052,95 +1066,42 @@ function computeLiveAccountBalances(state, mIdx, monthStr) {
   const targetYm = parseYmKeyFromLabel(monthStr);
   const accounts = state.globalData?.assets?.accounts || [];
   const rates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
-  const accMap = new Map();
+  const accCurMap = {};
   const baseMap = {};
   accounts.forEach(a => {
+    if (!a?.name) return;
     baseMap[a.name] = Number(a.values?.[mIdx] || 0);
-    accMap.set(a.name, a);
+    accCurMap[a.name] = a.currency || detectCurrencyByAccount(a.name);
   });
 
+  // P0-3：檢視「當月」時，排除同月內未來日期分期／預約帳（d > todayIso），與 computePreMonthSnapshots(..., asOfDate) 100% 對齊
+  const todayIso = fmtLocalIso(new Date());
+  const currentYm = `${todayIso.slice(0, 4)}/${todayIso.slice(5, 7)}`;
+  const isCurrentMonth = targetYm === currentYm;
+  const includeTxDate = (tx) => {
+    const iso = normalizeIsoDateShared(tx?.date || "");
+    if (!iso || `${iso.slice(0, 4)}/${iso.slice(5, 7)}` !== targetYm) return false;
+    if (isCurrentMonth && iso > todayIso) return false;
+    return true;
+  };
+
   const myEmail = (state.currentUser?.email || "").toLowerCase();
-  const monthPersonal = (state.personalTx || []).filter(t => parseYmKeyFromDateStr(t.date) === targetYm);
+  const monthPersonal = (state.personalTx || []).filter(includeTxDate);
   // 帳務準則 #2：無論停在個人或共同帳本，個人帳戶即時餘額一律扣除「全部共同帳本中本人付款的支出」
   const allSharedPool = Array.isArray(state.allSharedTx) ? state.allSharedTx : (state.sharedTx || []);
   const monthSharedMyPaid = allSharedPool.filter(t =>
-    parseYmKeyFromDateStr(t.date) === targetYm &&
+    includeTxDate(t) &&
     myEmail && (t.payerEmail || "").toLowerCase() === myEmail
   );
 
-  const curOf = (accName) => {
-    const a = accMap.get(accName);
-    return a?.currency || detectCurrencyByAccount(accName);
-  };
-
+  // P1-5：全面採用 Single Source of Truth 引擎 computeSingleTxAccountDeltas
   const applyDelta = (tx) => {
-    if (!tx || tx.type === "初始金額") return;
-    const amt = Math.abs(Number(tx.amount || 0));
-    const fee = Math.abs(Number(tx.fee || 0));
-    const disc = Math.abs(Number(tx.discount || 0));
-    const txCur = tx.currency || curOf(tx.account);
-    const netOut = Math.max(0, amt - disc) + fee;
-    const netIn = Math.max(0, amt + disc - fee);
-
-    if (tx.type === "餘額調整") {
-      if (tx.account && baseMap[tx.account] !== undefined && Number.isFinite(Number(tx.signedAmount))) {
-        const accCur = curOf(tx.account);
-        const signed = Number(tx.signedAmount);
-        const delta = txCur === accCur ? signed : convertCurrency(signed, txCur, accCur, rates);
-        baseMap[tx.account] = round2(baseMap[tx.account] + delta);
+    const deltas = computeSingleTxAccountDeltas(tx, accCurMap, rates);
+    Object.entries(deltas).forEach(([accName, delta]) => {
+      if (baseMap[accName] !== undefined && Number.isFinite(delta)) {
+        baseMap[accName] = round2(baseMap[accName] + delta);
       }
-      return;
-    }
-
-    if (tx.type === "轉帳") {
-      if (tx.account && baseMap[tx.account] !== undefined) {
-        const fromCur = curOf(tx.account);
-        const outInFromCur = txCur === fromCur ? netOut : convertCurrency(netOut, txCur, fromCur, rates);
-        baseMap[tx.account] = round2(baseMap[tx.account] - outInFromCur);
-      }
-      if (tx.toAccount && baseMap[tx.toAccount] !== undefined) {
-        const toCur = curOf(tx.toAccount);
-        const toFee = Math.abs(Number(tx.toFee || 0));
-        let inInToCur;
-        if (Number(tx.toAmount) > 0) {
-          const specifiedToCur = tx.toCurrency || toCur;
-          const netTo = Math.max(0, Number(tx.toAmount) - toFee);
-          inInToCur = specifiedToCur === toCur
-            ? netTo
-            : convertCurrency(netTo, specifiedToCur, toCur, rates);
-        } else {
-          inInToCur = txCur === toCur ? Math.max(0, amt - disc - toFee) : convertCurrency(Math.max(0, amt - disc - toFee), txCur, toCur, rates);
-        }
-        baseMap[tx.toAccount] = round2(baseMap[tx.toAccount] + inInToCur);
-      }
-      return;
-    }
-    if (tx.type === "轉出") {
-      if (tx.account && baseMap[tx.account] !== undefined) {
-        const accCur = curOf(tx.account);
-        const delta = txCur === accCur ? netOut : convertCurrency(netOut, txCur, accCur, rates);
-        baseMap[tx.account] = round2(baseMap[tx.account] - delta);
-      }
-      return;
-    }
-    if (tx.type === "轉入") {
-      if (tx.account && baseMap[tx.account] !== undefined) {
-        const accCur = curOf(tx.account);
-        const delta = txCur === accCur ? netIn : convertCurrency(netIn, txCur, accCur, rates);
-        baseMap[tx.account] = round2(baseMap[tx.account] + delta);
-      }
-      return;
-    }
-    if (!tx.account || baseMap[tx.account] === undefined) return;
-    const accCur = curOf(tx.account);
-
-    if (tx.type === "支出" || tx.type === "應付款項") {
-      const delta = txCur === accCur ? netOut : convertCurrency(netOut, txCur, accCur, rates);
-      baseMap[tx.account] = round2(baseMap[tx.account] - delta);
-    } else if (tx.type === "收入" || tx.type === "退款" || tx.type === "應收款項") {
-      const delta = txCur === accCur ? netIn : convertCurrency(netIn, txCur, accCur, rates);
-      baseMap[tx.account] = round2(baseMap[tx.account] + delta);
-    }
+    });
   };
 
   monthPersonal.forEach(applyDelta);
@@ -1390,24 +1351,34 @@ function openAccountLedgerSheet(accItem, mIdx, monthStr) {
           <div id="acctx-rows" class="space-y-1.5">
             ${visibleRows.length ? visibleRows.map((t, idx) => {
               const isIncomingTransfer = (t.type === "轉帳" && t.toAccount === accItem.name);
-              const isIncoming = isIncomingTransfer || ["收入", "退款", "應收款項", "轉入"].includes(t.type);
+              const isAdjust = t.type === "餘額調整";
+              const signedAdj = isAdjust && Number.isFinite(Number(t.signedAmount)) ? Number(t.signedAmount) : null;
+              const isIncoming = isAdjust
+                ? (signedAdj !== null ? signedAdj >= 0 : Number(t.amount || 0) >= 0)
+                : (isIncomingTransfer || ["收入", "退款", "應收款項", "轉入"].includes(t.type));
               const amt = Math.abs(Number(t.amount || 0));
               const fee = Math.abs(Number(t.fee || 0));
+              const toFee = Math.abs(Number(t.toFee || 0));
               const disc = Math.abs(Number(t.discount || 0));
-              const displayAmt = isIncomingTransfer
-                ? (Number(t.toAmount) > 0 ? Math.max(0, Number(t.toAmount) - Math.abs(Number(t.toFee || 0))) : Math.max(0, amt - disc))
-                : (isIncoming ? Math.max(0, amt + disc - fee) : (Math.max(0, amt - disc) + fee));
+              const displayAmt = isAdjust
+                ? Math.abs(signedAdj !== null ? signedAdj : amt)
+                : isIncomingTransfer
+                  ? (Number(t.toAmount) > 0 ? Math.max(0, Number(t.toAmount) - toFee) : Math.max(0, amt - disc - toFee))
+                  : (isIncoming ? Math.max(0, amt + disc - fee) : (Math.max(0, amt - disc) + fee));
               const displayCur = isIncomingTransfer && Number(t.toAmount) > 0 ? (t.toCurrency || accCur) : (t.currency || accCur);
               const sign = isIncoming ? "+" : "-";
               const colorCls = isIncoming ? "text-emerald-400" : "text-rose-400";
               const xferDir = t.type === "轉帳"
                 ? (t.account === accItem.name ? `轉出 → ${t.toAccount || ""}` : `轉入 ← ${t.account || ""}`)
                 : `${t.mainCat || ""}${t.subCat ? " · " + t.subCat : ""}`;
+              const feeNote = isIncomingTransfer
+                ? (toFee > 0 ? `（含入帳手續費 ${toFee}）` : "")
+                : (fee > 0 && !isIncoming ? `（含手續費 ${fee}）` : "");
               return `
                 <button type="button" data-tx-idx="${idx}" class="acctx-item-btn w-full text-left p-2.5 rounded-xl bg-slate-800/40 border flex items-center justify-between gap-2">
                   <div class="min-w-0 flex-1">
                     <div class="font-bold text-sm truncate">${esc(t.name || t.subCat || t.mainCat || t.type)}</div>
-                    <div class="text-[11px] text-slate-400 truncate mt-0.5">${esc(normalizeIsoDate(t.date))} ${esc(t.time || "")} · ${esc(xferDir)}${fee > 0 && !isIncoming ? `（含手續費 ${fee}）` : ""}${t.note ? " · " + esc(t.note) : ""}</div>
+                    <div class="text-[11px] text-slate-400 truncate mt-0.5">${esc(normalizeIsoDate(t.date))} ${esc(t.time || "")} · ${esc(xferDir)}${feeNote}${t.note ? " · " + esc(t.note) : ""}</div>
                   </div>
                   <div class="font-extrabold text-sm whitespace-nowrap shrink-0 ${colorCls}">${sign}${esc(displayCur)} ${Math.round(displayAmt).toLocaleString()}</div>
                 </button>
@@ -1426,14 +1397,26 @@ function openAccountLedgerSheet(accItem, mIdx, monthStr) {
     });
     sheet.querySelector("#acctx-excl-chk")?.addEventListener("change", async (ev) => {
       const checked = !!ev.target.checked;
+      const prev = !!accItem.excludeFromTotal;
       accItem.excludeFromTotal = checked;
-      await window.__FINANCE_APP__?.setAccountFlags?.(accItem.name, { excludeFromTotal: checked });
+      const ok = await window.__FINANCE_APP__?.setAccountFlags?.(accItem.name, { excludeFromTotal: checked });
+      if (ok === false) {
+        accItem.excludeFromTotal = prev;
+        ev.target.checked = prev;
+        return;
+      }
       window.showToast(checked ? `「${accItem.name}」已設為不計入總額（反灰顯示）` : `「${accItem.name}」已恢復計入總額`);
     });
     sheet.querySelector("#acctx-arch-chk")?.addEventListener("change", async (ev) => {
       const checked = !!ev.target.checked;
+      const prev = !!accItem.archived;
       accItem.archived = checked;
-      await window.__FINANCE_APP__?.setAccountFlags?.(accItem.name, { archived: checked });
+      const ok = await window.__FINANCE_APP__?.setAccountFlags?.(accItem.name, { archived: checked });
+      if (ok === false) {
+        accItem.archived = prev;
+        ev.target.checked = prev;
+        return;
+      }
       window.showToast(checked ? `「${accItem.name}」已封存並折疊` : `「${accItem.name}」已解除封存`);
     });
     sheet.querySelector("#acctx-ren-btn").onclick = async () => {
@@ -1460,7 +1443,10 @@ function openAccountLedgerSheet(accItem, mIdx, monthStr) {
         displayLimit = 100;
         if (scope === "all") {
           window.showToast("正在載入全部歷史明細...");
-          await window.__FINANCE_APP__?.ensureAllTxLoaded?.(false);
+          await Promise.all([
+            window.__FINANCE_APP__?.ensureAllPersonalTxLoaded?.(false),
+            window.__FINANCE_APP__?.ensureAllTxLoaded?.(false)
+          ]);
         }
         renderContent();
       };
@@ -1787,8 +1773,48 @@ function openDeduplicateTxModal(defaultMonthList, allBookList, monthStr) {
             PhotoDB.del(dup.id).catch(() => {});
             revokePhotoUrlById(dup.id);
           }
-          window.__FINANCE_APP__?.removeLocalTx?.(dup.id, bookId);
         });
+        const delIds = toDelete.map(d => d.id);
+        if (window.__FINANCE_APP__?.removeLocalTxBatch) {
+          window.__FINANCE_APP__.removeLocalTxBatch(delIds, bookId, false);
+        } else {
+          delIds.forEach(id => window.__FINANCE_APP__?.removeLocalTx?.(id, bookId));
+        }
+
+        // P0-5：依刪除交易的月份彙整反向變動，級聯修正所有後續月份期初快照（只寫 1 次雲端 overview）
+        const cascadeFn = window.__FINANCE_APP__?.cascadePastMonthDelta;
+        if (cascadeFn && st?.globalData) {
+          const myEmail = st?.currentUser?.email || auth.currentUser?.email || "";
+          const accCurMap = buildAccCurMapFromState(st);
+          const rates = st?.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
+          const negByYm = new Map();
+          for (const dup of toDelete) {
+            if (!shouldTxAffectMyBalances(dup, bookId, myEmail)) continue;
+            const iso = normalizeIsoDateShared(dup.date || "");
+            if (!iso || iso.length < 7) continue;
+            const ym = iso.slice(0, 7);
+            const deltas = computeSingleTxAccountDeltas(dup, accCurMap, rates);
+            if (!Object.keys(deltas).length) continue;
+            if (!negByYm.has(ym)) negByYm.set(ym, {});
+            const bucket = negByYm.get(ym);
+            Object.entries(deltas).forEach(([accName, d]) => {
+              bucket[accName] = round2((bucket[accName] || 0) - d);
+            });
+          }
+          let cascadedAny = false;
+          for (const [ym, negDeltas] of negByYm.entries()) {
+            const clean = {};
+            Object.entries(negDeltas).forEach(([k, v]) => { if (Math.abs(v) >= 0.005) clean[k] = v; });
+            if (Object.keys(clean).length) {
+              const changed = await cascadeFn(`${ym}-01`, clean, { skipCloudSave: true });
+              if (changed) cascadedAny = true;
+            }
+          }
+          if (cascadedAny) {
+            await window.__FINANCE_APP__?.saveOverview?.();
+          }
+        }
+
         wrap.remove();
         window.__FINANCE_APP__?.refreshView?.();
         window.showToast(`已批次清理 ${toDelete.length} 筆重複明細`);
@@ -1815,11 +1841,11 @@ function patchLedgerAndBalances() {
   const targetYm = parseYmKeyFromLabel(monthStr);
 
   const isShared = state.activeBookId !== "personal";
-  const sourceList = (isShared ? state.sharedTx : state.personalTx)
-    .slice()
+  // P1-6：先篩選當月再排序，避免 15,000 筆全歷史在每次點日期／搜尋時重複 O(N log N) 排序
+  const rawList = (isShared ? state.sharedTx : state.personalTx) || [];
+  const monthAll = rawList
+    .filter(tx => !targetYm || parseYmKeyFromDateStr(tx.date) === targetYm)
     .sort((a, b) => txToTimestamp(b) - txToTimestamp(a));
-
-  const monthAll = sourceList.filter(tx => !targetYm || parseYmKeyFromDateStr(tx.date) === targetYm);
   const ymObj = getActiveYearMonth(monthStr, monthAll);
   alignSelectedDayToMonth(ymObj, monthAll);
 
@@ -1867,7 +1893,10 @@ function patchLedgerAndBalances() {
     return hay.includes(kw);
   });
 
-  prunePhotoUrlCache(new Set(filtered.filter(t => t.hasPhoto).map(t => t.id)));
+  const visibleFiltered = (ledgerViewMode === "month" && filtered.length > monthListLimit)
+    ? filtered.slice(0, monthListLimit)
+    : filtered;
+  prunePhotoUrlCache(new Set(visibleFiltered.filter(t => t.hasPhoto).map(t => t.id)));
 
   const cntEl = document.getElementById("txt-tx-count");
   if (cntEl) cntEl.textContent = `${filtered.length} 筆`;
@@ -1875,7 +1904,7 @@ function patchLedgerAndBalances() {
   if (dedupBtn) {
     dedupBtn.onclick = (ev) => {
       ev.stopPropagation();
-      openDeduplicateTxModal(monthAll, sourceList, monthStr);
+      openDeduplicateTxModal(monthAll, rawList, monthStr);
     };
   }
 
@@ -1886,7 +1915,7 @@ function patchLedgerAndBalances() {
       listEl.innerHTML = `<div class="glass-card text-sm text-slate-400 py-6 text-center">${ledgerViewMode === "day" ? `${esc(selectedIsoDay)} 尚無記帳紀錄` : "本月尚無符合條件的記帳紀錄"}<br><span class="text-xs">點選底部中央「＋」記一筆，或切至「整月」檢視</span></div>`;
     } else {
       const groups = new Map();
-      filtered.forEach(tx => {
+      visibleFiltered.forEach(tx => {
         const dKey = normalizeIsoDate(tx.date) || "未指定日期";
         if (!groups.has(dKey)) groups.set(dKey, []);
         groups.get(dKey).push(tx);
@@ -2042,6 +2071,17 @@ function patchLedgerAndBalances() {
 
         listEl.appendChild(grpWrap);
       });
+      if (ledgerViewMode === "month" && filtered.length > visibleFiltered.length) {
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "w-full py-2.5 rounded-xl btn-secondary font-bold text-xs text-cyan-400";
+        moreBtn.textContent = `載入更多本月明細（已顯示 ${visibleFiltered.length} / ${filtered.length} 筆）`;
+        moreBtn.addEventListener("click", () => {
+          monthListLimit += 120;
+          patchLedgerAndBalances();
+        });
+        listEl.appendChild(moreBtn);
+      }
     }
   }
 
@@ -2273,22 +2313,32 @@ function patchLedgerAndBalances() {
     };
 
     const restoreBarHtml = hiddenCardAccs.length ? `
-      <div class="p-2 rounded-xl bg-slate-800/40 border flex items-center justify-between gap-2 text-[11px]">
+      <div class="card-gap-banner col-span-full p-2 rounded-xl bg-slate-800/40 border flex items-center justify-between gap-2 text-[11px]">
         <span class="text-slate-400">已隱藏 ${hiddenCardAccs.length} 張信用卡試算</span>
         <button type="button" id="btn-restore-cardgap" class="px-2.5 py-1 rounded-lg btn-secondary font-bold text-cyan-400">全部恢復顯示</button>
       </div>` : "";
 
     if (!cards.length) {
-      gapEl.innerHTML = restoreBarHtml + `<div class="text-xs text-slate-400 py-4 text-center">目前沒有顯示中的信用卡試算（僅篩選「信用卡」分類，已排除悠遊卡等電子票證）。</div>`;
+      gapEl.innerHTML = restoreBarHtml + `<div class="card-gap-banner col-span-full text-xs text-slate-400 py-4 text-center">目前沒有顯示中的信用卡試算（僅篩選「信用卡」分類，已排除悠遊卡等電子票證）。</div>`;
     } else if (!banks.length) {
-      gapEl.innerHTML = restoreBarHtml + `<div class="text-xs text-slate-400 py-4 text-center">請先新增至少一個「銀行」或「現金」帳戶作為扣款帳戶。</div>`;
+      gapEl.innerHTML = restoreBarHtml + `<div class="card-gap-banner col-span-full text-xs text-slate-400 py-4 text-center">請先新增至少一個「銀行」或「現金」帳戶作為扣款帳戶。</div>`;
     } else {
-      // Bug D4 修復：優先使用卡片已設定的 c.card.payAccount，並依「共用扣款銀行」彙整多卡合計應繳，絕不隱藏合併透支缺口！
+      // P1-2：若卡片有設定結帳日（closingDay），使用 computeCardStatementStatus 精準對齊「本期已出帳應繳」；否則回退至帳面欠款
+      const myEmail = (state.currentUser?.email || "").toLowerCase();
+      const allSharedPool = Array.isArray(state.allSharedTx) ? state.allSharedTx : (state.sharedTx || []);
+      const cardTxPool = [
+        ...(state.personalTx || []),
+        ...allSharedPool.filter(t => myEmail && (t.payerEmail || "").toLowerCase() === myEmail)
+      ];
+      const nowDate = new Date();
       const cardBankAssignments = cards.map(c => {
         const chosenBank = savedMap[c.name] || c?.card?.payAccount || (banks.find(b => b.name === defaultPairs[c.name])?.name) || banks[0].name;
+        const stmt = computeCardStatementStatus(c, cardTxPool, nowDate, rates);
         const cBalRaw = Number(liveMap[c.name] || 0);
-        const cDue = cBalRaw < 0 ? toTwd(Math.abs(cBalRaw), c.currency || detectCurrencyByAccount(c.name), rates) : 0;
-        return { card: c, chosenBank, cDue };
+        const liveDue = cBalRaw < 0 ? toTwd(Math.abs(cBalRaw), c.currency || detectCurrencyByAccount(c.name), rates) : 0;
+        const cDue = stmt ? toTwd(stmt.owe, stmt.currency, rates) : liveDue;
+        const unbilledTwd = stmt ? toTwd(stmt.unbilled, stmt.currency, rates) : 0;
+        return { card: c, chosenBank, cDue, stmt, unbilledTwd };
       });
       const bankAgg = new Map();
       cardBankAssignments.forEach(({ card, chosenBank, cDue }) => {
@@ -2306,18 +2356,21 @@ function patchLedgerAndBalances() {
         .map(g => {
           const gap = Math.round(g.totalDue - g.bBal);
           return `
-            <div class="p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/15 text-xs space-y-1">
+            <div class="card-gap-banner col-span-full p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/15 text-xs space-y-1">
               <div class="font-extrabold text-rose-400">⚠ 多卡共用扣款警示：${esc(g.bank)} 合計不足 NT$ ${gap.toLocaleString()}</div>
               <div class="text-[11px] text-slate-300">共用卡片（${g.cardNames.map(esc).join("、")}）合計應繳 NT$ ${Math.round(g.totalDue).toLocaleString()}，高於帳戶餘額 NT$ ${Math.round(g.bBal).toLocaleString()}。</div>
             </div>`;
         }).join("");
 
-      gapEl.innerHTML = restoreBarHtml + aggWarnHtml + cardBankAssignments.map(({ card: c, chosenBank, cDue }) => {
+      gapEl.innerHTML = restoreBarHtml + aggWarnHtml + cardBankAssignments.map(({ card: c, chosenBank, cDue, stmt, unbilledTwd }) => {
         const g = bankAgg.get(chosenBank);
         const bBal = g ? g.bBal : 0;
         const need = Math.max(0, cDue - bBal);
         const aggNeed = g ? Math.max(0, g.totalDue - bBal) : need;
         const isWarn = need > 0 || aggNeed > 0;
+        const dueLabel = stmt
+          ? `本期帳單：$${Math.round(cDue).toLocaleString()}${unbilledTwd > 0 ? `（未出帳 $${Math.round(unbilledTwd).toLocaleString()}）` : ""}`
+          : `應繳：$${Math.round(cDue).toLocaleString()}`;
         return `
           <div class="p-2.5 rounded-xl border ${isWarn ? "bg-rose-500/10 border-rose-500/30" : "bg-slate-800/40"} text-xs space-y-1.5">
             <div class="flex justify-between items-center gap-2 font-bold text-sm">
@@ -2327,14 +2380,14 @@ function patchLedgerAndBalances() {
                 <button type="button" data-hide-card="${esc(c.name)}" class="hide-card-gap px-2 py-0.5 rounded-lg btn-secondary text-slate-300 text-xs font-bold" title="僅從補水試算移除，不刪除原帳戶">移除</button>
               </div>
             </div>
-            <div class="flex items-center justify-between gap-2 text-slate-400">
+            <div class="flex items-center justify-between gap-2 text-slate-400 flex-wrap">
               <div class="flex items-center gap-1 min-w-0">
                 <span class="shrink-0">扣款戶：</span>
                 <select data-card="${esc(c.name)}" class="card-bank-sel p-1 text-xs font-semibold truncate">
                   ${banks.map(b => `<option value="${esc(b.name)}" ${b.name === chosenBank ? "selected" : ""}>${esc(b.name)} ($${Math.round(Number(liveMap[b.name] || 0)).toLocaleString()})</option>`).join("")}
                 </select>
               </div>
-              <span class="shrink-0">應繳：$${Math.round(cDue).toLocaleString()}</span>
+              <span class="shrink-0">${dueLabel}</span>
             </div>
           </div>`;
       }).join("");
@@ -2363,6 +2416,8 @@ function patchLedgerAndBalances() {
 }
 
 function renderStatisticsCharts(state, monthAll, mIdx) {
+  // P1-6：統計頁隱藏時略過 15,000 筆掃描與 SVG 重繪，切至統計頁時會自動觸發 notifyRender()
+  if (document.getElementById("tab-stats")?.classList.contains("hidden")) return;
   const donutBox = document.getElementById("chart-category-donut");
   const barsBox = document.getElementById("chart-monthly-bars");
   const lineBox = document.getElementById("chart-networth-line");
@@ -2374,7 +2429,7 @@ function renderStatisticsCharts(state, monthAll, mIdx) {
   monthAll.forEach(tx => {
     if (isTransferOrAdvanceShared(tx)) return;
     if (tx.type !== "支出" && tx.type !== "應付款項") return;
-    const amt = toTwd(getNetTxAmount(tx), tx.currency || detectCurrencyByAccount(tx.account), rates);
+    const amt = txToTwdLocked(tx, rates);
     const cat = tx.mainCat || "其他";
     catTotals[cat] = (catTotals[cat] || 0) + amt;
     totalExp += amt;
@@ -2423,7 +2478,7 @@ function renderStatisticsCharts(state, monthAll, mIdx) {
     allTx.forEach(t => {
       if (parseYmKeyFromDateStr(t.date) !== ym) return;
       if (isTransferOrAdvanceShared(t)) return;
-      const a = toTwd(getNetTxAmount(t), t.currency || detectCurrencyByAccount(t.account), rates);
+      const a = txToTwdLocked(t, rates);
       if (t.type === "支出" || t.type === "應付款項") exp += a;
       if (t.type === "收入" || t.type === "退款") inc += a;
     });
@@ -2959,6 +3014,7 @@ function buildQuickEntryUI() {
   });
   document.getElementById("btn-mode-month")?.addEventListener("click", () => {
     ledgerViewMode = "month";
+    monthListLimit = 120;
     patchLedgerAndBalances();
   });
   document.getElementById("btn-jump-today")?.addEventListener("click", () => goToToday());
@@ -2966,12 +3022,14 @@ function buildQuickEntryUI() {
   let searchDebounceTimer = null;
   document.getElementById("inp-tx-search")?.addEventListener("input", (e) => {
     searchQuery = e.target.value || "";
+    monthListLimit = 120;
     clearTimeout(searchDebounceTimer);
     searchDebounceTimer = setTimeout(() => patchLedgerAndBalances(), 180);
   });
   document.querySelectorAll(".ftype-chip").forEach(chip => {
     chip.addEventListener("click", () => {
       activeTypeFilter = chip.dataset.ftype;
+      monthListLimit = 120;
       document.querySelectorAll(".ftype-chip").forEach(c => {
         c.classList.remove("btn-primary");
         c.classList.add("btn-secondary");
@@ -3298,9 +3356,13 @@ function buildQuickEntryUI() {
 
   document.getElementById("qe-acc-sel").addEventListener("change", () => {
     currencyManual = false;
+    xferCustomToAmount = "";
     updateQuickSummary();
   });
-  document.getElementById("qe-to-acc-sel").addEventListener("change", () => updateQuickSummary());
+  document.getElementById("qe-to-acc-sel").addEventListener("change", () => {
+    xferCustomToAmount = "";
+    updateQuickSummary();
+  });
   document.getElementById("qe-save-btn").addEventListener("click", () => commitQuickTx(false));
   document.getElementById("qe-save-top").addEventListener("click", () => commitQuickTx(false));
   document.getElementById("qe-save-again-btn").addEventListener("click", () => commitQuickTx(true));
@@ -3361,6 +3423,7 @@ function refreshTransferVisualCard() {
       aSel.value = bSel.value;
       bSel.value = tmp;
       currencyManual = false;
+      xferCustomToAmount = "";
       updateQuickSummary();
     };
   }
@@ -3862,8 +3925,8 @@ async function commitQuickTx(keepOpen) {
     const timeInpVal = document.getElementById("qe-time-inp").value || "";
     const fxRates = state.forexRates || { JPY: 0.21, KRW: 0.024, USD: 32.2 };
 
-    // 跨幣別轉帳：保留目標幣別與換算（或手動微調）後入帳金額；同幣別轉帳清除殘留 toAmount
-    let xferExtra = {};
+    // 跨幣別轉帳：保留目標幣別與換算（或手動微調）後入帳金額；同幣別或非轉帳清除殘留轉帳欄位
+    let xferExtra = { toAccount: "", toAmount: 0, toCurrency: "", toFee: 0 };
     if (isXfer && toAcc) {
       const fromCur = detectCurrencyByAccount(acc);
       const toCur = detectCurrencyByAccount(toAcc);
@@ -3872,9 +3935,9 @@ async function commitQuickTx(keepOpen) {
         const converted = (isFinite(customInNum) && customInNum > 0)
           ? round2(customInNum)
           : convertCurrency(amt, chosenCur || fromCur, toCur, fxRates);
-        xferExtra = { toAmount: converted, toCurrency: toCur };
+        xferExtra = { toAccount: toAcc, toAmount: converted, toCurrency: toCur };
       } else {
-        xferExtra = { toAmount: 0, toCurrency: "" };
+        xferExtra = { toAccount: toAcc, toAmount: 0, toCurrency: "", toFee: 0 };
       }
     }
 
@@ -3897,6 +3960,10 @@ async function commitQuickTx(keepOpen) {
     if (prevSnapshot) {
       const origTime = timeInpVal || prevSnapshot.time || `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
       const parsedTs = Date.parse(`${pickedDate.replace(/-/g, "/")} ${origTime}`);
+      const isEditingAdjust = prevSnapshot.type === "餘額調整" && currentType === "餘額調整";
+      const updatedSignedAmount = isEditingAdjust
+        ? (Number(prevSnapshot.signedAmount) < 0 ? -amt : amt)
+        : undefined;
       const basePayload = {
         ...prevSnapshot,
         type: currentType,
@@ -3918,13 +3985,23 @@ async function commitQuickTx(keepOpen) {
         invoiceNo: pendingInvoiceNo || "",
         hasPhoto: pendingPhotoBlob ? true : (pendingPhotoRemoved ? false : !!prevSnapshot.hasPhoto),
         ...xferExtra,
+        ...(isEditingAdjust ? { signedAmount: updatedSignedAmount } : {}),
         updatedAt: now.toISOString()
       };
       delete basePayload.id;
       delete basePayload._book;
-      // 若幣別或金額異動，重算鎖定匯率；否則保留歷史鎖定匯率
-      const fxChanged = basePayload.currency !== prevSnapshot.currency || Number(basePayload.amount) !== Number(prevSnapshot.amount) || Number(basePayload.fee) !== Number(prevSnapshot.fee);
-      const payload = fxChanged ? applyLockedFxToTx({ ...basePayload, fxRate: undefined, twdAmount: undefined }, fxRates) : applyLockedFxToTx(basePayload, fxRates);
+      if (!isEditingAdjust) delete basePayload.signedAmount;
+      // P1-4：僅在幣別變更時重抓今日匯率；同幣別修改金額／手續費時保留歷史鎖定 fxRate 並依原匯率重算 twdAmount
+      const currencyChanged = String(basePayload.currency || "TWD").toUpperCase() !== String(prevSnapshot.currency || "TWD").toUpperCase();
+      const amountOrFeeChanged = Number(basePayload.amount) !== Number(prevSnapshot.amount) || Number(basePayload.fee) !== Number(prevSnapshot.fee);
+      let payload;
+      if (currencyChanged) {
+        payload = applyLockedFxToTx({ ...basePayload, fxRate: undefined, twdAmount: undefined }, fxRates);
+      } else if (amountOrFeeChanged) {
+        payload = applyLockedFxToTx({ ...basePayload, twdAmount: undefined }, fxRates);
+      } else {
+        payload = applyLockedFxToTx(basePayload, fxRates);
+      }
 
       savedTxId = prevSnapshot.id;
       // 照片先寫入本機 IndexedDB，避免離線或中斷造成照片遺失

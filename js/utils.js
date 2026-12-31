@@ -511,8 +511,16 @@ export function parseMozeCsv(text, opts = {}) {
     const type = (idx.type >= 0 && r[idx.type]) ? String(r[idx.type]).trim() : (rawAmt < 0 ? "支出" : "收入");
     const cur = (idx.cur >= 0 && r[idx.cur]) ? String(r[idx.cur]).trim().toUpperCase() : detectAccountCurrency(accName);
     const rawDate = idx.date >= 0 ? String(r[idx.date] || "").trim() : "";
-    const dateStr = normalizeIsoDate(rawDate);
-    const timeStr = (idx.time >= 0 && r[idx.time]) ? String(r[idx.time]).trim() : "09:00";
+    const dateStr = rawDate ? normalizeIsoDate(rawDate) : (type === "初始金額" ? "1970-01-01" : "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      skippedRows.push({ row: i + 1, reason: `無效日期格式「${rawDate}」` });
+      continue;
+    }
+    const rawTimeStr = idx.time >= 0 ? String(r[idx.time] || "").trim() : "";
+    const hasExplicitTime = /^\d{1,2}:\d{2}/.test(rawTimeStr);
+    const timeStr = hasExplicitTime
+      ? rawTimeStr.replace(/^(\d):/, "0$1:")
+      : (rawTimeStr || "09:00");
     const parsedTs = Date.parse(`${dateStr.replace(/-/g, "/")} ${timeStr}`) || Date.now();
 
     const absAmt = Math.abs(rawAmt);
@@ -548,6 +556,7 @@ export function parseMozeCsv(text, opts = {}) {
       merchant: idx.merch >= 0 ? String(r[idx.merch] || "").trim() : "",
       date: dateStr,
       time: timeStr,
+      _hasExplicitTime: hasExplicitTime,
       ts: parsedTs,
       project: idx.proj >= 0 ? String(r[idx.proj] || "").trim() : "",
       note: idx.note >= 0 ? String(r[idx.note] || "").trim() : "",
@@ -579,50 +588,11 @@ export function parseMozeCsv(text, opts = {}) {
   });
 
   // Pass 3: 依帳戶主幣別精算截至 asOfDate 的累積餘額，並把未來分期分離至 futureByAcc
-  const accBalances = {};
-  const futureByAcc = {};
-  let futureCount = 0;
-
-  for (const rec of records) {
-    const accName = rec.account;
-    const accPrimaryCur = currenciesByAcc[accName] || rec.currency || "TWD";
-    const isFuture = !!(asOfDate && rec.date && rec.date > asOfDate && rec.type !== "初始金額");
-
-    let signedBase = 0;
-    if (rec.type === "支出" || rec.type === "轉出" || rec.type === "應付款項" || (rec.type === "轉帳" && rec.toAccount)) {
-      signedBase = -rec.amount;
-    } else if (rec.type === "收入" || rec.type === "轉入" || rec.type === "退款" || rec.type === "應收款項") {
-      signedBase = rec.amount;
-    } else if (rec.type === "餘額調整" || rec.type === "初始金額") {
-      signedBase = Number.isFinite(rec.signedAmount) ? rec.signedAmount : rec.amount;
-    } else {
-      signedBase = rec.amount;
-    }
-
-    const rawDelta = round2(signedBase - rec.fee + rec.discount);
-    const convertedDelta = rec.currency === accPrimaryCur
-      ? rawDelta
-      : round2(convertCurrency(rawDelta, rec.currency, accPrimaryCur, rates));
-
-    if (isFuture) {
-      futureCount++;
-      futureByAcc[accName] = round2((futureByAcc[accName] || 0) + convertedDelta);
-      continue;
-    }
-
-    accBalances[accName] = round2((accBalances[accName] || 0) + convertedDelta);
-
-    if (rec.type === "轉帳" && rec.toAccount) {
-      const toPrimaryCur = currenciesByAcc[rec.toAccount] || rec.toCurrency || detectAccountCurrency(rec.toAccount) || "TWD";
-      const inAmt = Number(rec.toAmount) > 0 ? Number(rec.toAmount) : rec.amount;
-      const inCur = rec.toCurrency || rec.currency || toPrimaryCur;
-      const inNet = round2(inAmt - (Number(rec.toFee) || 0));
-      const convertedIn = inCur === toPrimaryCur
-        ? inNet
-        : round2(convertCurrency(inNet, inCur, toPrimaryCur, rates));
-      accBalances[rec.toAccount] = round2((accBalances[rec.toAccount] || 0) + convertedIn);
-    }
-  }
+  const { accBalances, futureByAcc, futureCount } = recomputeBalancesFromRecords(records, {
+    asOfDate,
+    rates,
+    currenciesByAcc
+  });
 
   const validDates = records.map((r) => r.date).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
   return {
@@ -639,10 +609,82 @@ export function parseMozeCsv(text, opts = {}) {
 }
 
 /**
+ * 依交易紀錄清單重算各帳戶截至 asOfDate 之累計餘額與未來分期（供 parseMozeCsv 與帳戶映射後重算共用）
+ */
+export function recomputeBalancesFromRecords(records, opts = {}) {
+  const rates = opts.rates || DEFAULT_FOREX_RATES;
+  const asOfDate = opts.asOfDate ? normalizeIsoDate(opts.asOfDate) : "";
+  const currenciesByAcc = opts.currenciesByAcc || {};
+  const accBalances = {};
+  const futureByAcc = {};
+  const initialAnchorsByAcc = {};
+  let futureCount = 0;
+
+  for (const rec of (records || [])) {
+    if (!rec || !rec.account) continue;
+    const accName = rec.account;
+    const accPrimaryCur = currenciesByAcc[accName] || rec.currency || detectAccountCurrency(accName) || "TWD";
+    const recDate = normalizeIsoDate(rec.date || "");
+    const isFuture = !!(asOfDate && recDate && recDate > asOfDate && rec.type !== "初始金額");
+
+    let signedBase = 0;
+    if (rec.type === "支出" || rec.type === "轉出" || rec.type === "應付款項" || (rec.type === "轉帳" && rec.toAccount)) {
+      signedBase = -Math.abs(Number(rec.amount || 0));
+    } else if (rec.type === "收入" || rec.type === "轉入" || rec.type === "退款" || rec.type === "應收款項") {
+      signedBase = Math.abs(Number(rec.amount || 0));
+    } else if (rec.type === "餘額調整" || rec.type === "初始金額") {
+      signedBase = Number.isFinite(Number(rec.signedAmount)) ? Number(rec.signedAmount) : Math.abs(Number(rec.amount || 0));
+    } else {
+      signedBase = Math.abs(Number(rec.amount || 0));
+    }
+
+    const rawDelta = round2(signedBase - Math.abs(Number(rec.fee || 0)) + Math.abs(Number(rec.discount || 0)));
+    const convertedDelta = (rec.currency || accPrimaryCur) === accPrimaryCur
+      ? rawDelta
+      : round2(convertCurrency(rawDelta, rec.currency || accPrimaryCur, accPrimaryCur, rates));
+
+    if (rec.type === "初始金額") {
+      initialAnchorsByAcc[accName] = round2((initialAnchorsByAcc[accName] || 0) + convertedDelta);
+    }
+
+    if (isFuture) {
+      futureCount++;
+      if (accBalances[accName] === undefined) accBalances[accName] = 0;
+      futureByAcc[accName] = round2((futureByAcc[accName] || 0) + convertedDelta);
+      if (rec.type === "轉帳" && rec.toAccount) {
+        if (accBalances[rec.toAccount] === undefined) accBalances[rec.toAccount] = 0;
+        const toPrimaryCur = currenciesByAcc[rec.toAccount] || rec.toCurrency || detectAccountCurrency(rec.toAccount) || "TWD";
+        const inAmt = Number(rec.toAmount) > 0 ? Number(rec.toAmount) : Math.abs(Number(rec.amount || 0));
+        const inCur = rec.toCurrency || rec.currency || toPrimaryCur;
+        const inNet = round2(inAmt - Math.abs(Number(rec.toFee || 0)));
+        const convertedIn = inCur === toPrimaryCur ? inNet : round2(convertCurrency(inNet, inCur, toPrimaryCur, rates));
+        futureByAcc[rec.toAccount] = round2((futureByAcc[rec.toAccount] || 0) + convertedIn);
+      }
+      continue;
+    }
+
+    accBalances[accName] = round2((accBalances[accName] || 0) + convertedDelta);
+
+    if (rec.type === "轉帳" && rec.toAccount) {
+      const toPrimaryCur = currenciesByAcc[rec.toAccount] || rec.toCurrency || detectAccountCurrency(rec.toAccount) || "TWD";
+      const inAmt = Number(rec.toAmount) > 0 ? Number(rec.toAmount) : Math.abs(Number(rec.amount || 0));
+      const inCur = rec.toCurrency || rec.currency || toPrimaryCur;
+      const inNet = round2(inAmt - Math.abs(Number(rec.toFee || 0)));
+      const convertedIn = inCur === toPrimaryCur
+        ? inNet
+        : round2(convertCurrency(inNet, inCur, toPrimaryCur, rates));
+      accBalances[rec.toAccount] = round2((accBalances[rec.toAccount] || 0) + convertedIn);
+    }
+  }
+
+  return { accBalances, futureByAcc, futureCount, initialAnchorsByAcc };
+}
+
+/**
  * 將 MOZE CSV 內的「轉出 + 轉入」配對合併為單筆「轉帳」（O(N) 依日期分桶）
  * 支援：
- * 1. 同幣別同金額（優先配對同時間）
- * 2. 跨幣別同日同時間（如 TWD 轉出 → JPY 轉入，保留 toAmount / toCurrency / toFee，不混幣別加總手續費）
+ * 1. 同幣別同金額（優先配對同時間，入帳端手續費獨立保存於 toFee 不移轉至轉出端）
+ * 2. 跨幣別同日同明確時間或同名（避免缺時間預設 09:00 造成不相關跨幣轉帳誤配）
  */
 export function pairMozeTransfers(records) {
   const merged = [];
@@ -663,7 +705,9 @@ export function pairMozeTransfers(records) {
     if (used.has(i)) continue;
     const r = records[i];
     if (r.type !== "轉出" && r.type !== "轉入") {
-      merged.push(r);
+      const cleanRec = { ...r };
+      delete cleanRec._hasExplicitTime;
+      merged.push(cleanRec);
       continue;
     }
     const wantType = r.type === "轉出" ? "轉入" : "轉出";
@@ -679,13 +723,14 @@ export function pairMozeTransfers(records) {
       const sameCur = (r.currency || "TWD") === (o.currency || "TWD");
       const sameAmt = Math.abs(Number(r.amount || 0) - Number(o.amount || 0)) < 0.01;
       const sameTime = (r.time || "") === (o.time || "");
+      const bothExplicitTime = r._hasExplicitTime !== false && o._hasExplicitTime !== false;
       const sameName = !!(r.name && o.name && r.name === o.name);
 
       if (sameCur && sameAmt) {
         const score = 100 + (sameTime ? 20 : 0) + (sameName ? 10 : 0);
         if (score > bestScore) { bestScore = score; bestIdx = j; }
-      } else if (!sameCur && sameTime) {
-        const score = 60 + (sameName ? 10 : 0);
+      } else if (!sameCur && ((sameTime && bothExplicitTime) || sameName)) {
+        const score = 60 + (sameTime && bothExplicitTime ? 15 : 0) + (sameName ? 20 : 0);
         if (score > bestScore) { bestScore = score; bestIdx = j; }
       }
     }
@@ -701,23 +746,24 @@ export function pairMozeTransfers(records) {
         type: "轉帳",
         account: outRec.account,
         toAccount: inRec.account,
-        fee: isCrossCur
-          ? round2(Number(outRec.fee) || 0)
-          : round2((Number(outRec.fee) || 0) + (Number(inRec.fee) || 0)),
+        fee: round2(Number(outRec.fee) || 0),
         discount: round2((Number(outRec.discount) || 0) + (Number(inRec.discount) || 0)),
         name: outRec.name || inRec.name || `${outRec.account}→${inRec.account}`,
         note: outRec.note || inRec.note || ""
       };
+      delete mergedRec._hasExplicitTime;
       if (isCrossCur || Math.abs(Number(outRec.amount) - Number(inRec.amount)) >= 0.01) {
         mergedRec.toAmount = Number(inRec.amount) || 0;
         mergedRec.toCurrency = inRec.currency || "TWD";
       }
-      if (isCrossCur && Number(inRec.fee) > 0) {
+      if (Number(inRec.fee) > 0) {
         mergedRec.toFee = round2(Number(inRec.fee));
       }
       merged.push(mergedRec);
     } else {
-      merged.push(r);
+      const cleanRec = { ...r };
+      delete cleanRec._hasExplicitTime;
+      merged.push(cleanRec);
     }
   }
 
@@ -772,44 +818,22 @@ export function buildMozeCsvString(txList) {
 
 /**
  * 計算匯入 CSV 後，指定目標月份的「期初快照」應設為多少
- * liveBalance = snapshot + monthDelta => snapshot = cumulativeBalance - monthDelta
+ * liveBalance(<= asOfDate) = snapshot + monthDelta(<= asOfDate) => snapshot = cumulativeBalance - monthDelta
+ * 注意：傳入 asOfDate 時會排除同月未來分期（d > asOfDate），杜絕當月 1 號憑空冒出假餘額！
  */
-export function computePreMonthSnapshots(cumulativeBalances, allMonthTx, targetYmPrefix, accCurMap = {}, rates = DEFAULT_FOREX_RATES) {
+export function computePreMonthSnapshots(cumulativeBalances, allMonthTx, targetYmPrefix, accCurMap = {}, rates = DEFAULT_FOREX_RATES, asOfDate = "") {
   const monthDelta = {};
-  const addDelta = (acc, delta, txCur) => {
-    if (!acc) return;
-    const accCur = accCurMap[acc] || detectAccountCurrency(acc) || "TWD";
-    const cur = txCur || accCur;
-    const conv = cur === accCur ? delta : round2(convertCurrency(delta, cur, accCur, rates));
-    monthDelta[acc] = round2((monthDelta[acc] || 0) + conv);
-  };
+  const cutoff = asOfDate ? normalizeIsoDate(asOfDate) : "";
 
   (allMonthTx || []).forEach((tx) => {
     const d = normalizeIsoDate(tx.date || "");
     if (!targetYmPrefix || !d.startsWith(targetYmPrefix)) return;
+    if (cutoff && d > cutoff) return;
     if (tx.type === "初始金額") return;
-    const amt = Math.abs(Number(tx.amount || 0));
-    const fee = Math.abs(Number(tx.fee || 0));
-    const disc = Math.abs(Number(tx.discount || 0));
-    const cur = tx.currency || "TWD";
-    if (tx.type === "支出" || tx.type === "應付款項") {
-      addDelta(tx.account, -(amt + fee - disc), cur);
-    } else if (tx.type === "收入" || tx.type === "退款" || tx.type === "應收款項") {
-      addDelta(tx.account, amt - fee + disc, cur);
-    } else if (tx.type === "餘額調整") {
-      const signed = Number.isFinite(Number(tx.signedAmount)) ? Number(tx.signedAmount) : amt;
-      addDelta(tx.account, signed - fee + disc, cur);
-    } else if (tx.type === "轉出") {
-      addDelta(tx.account, -(amt + fee - disc), cur);
-    } else if (tx.type === "轉入") {
-      addDelta(tx.account, amt - fee + disc, cur);
-    } else if (tx.type === "轉帳") {
-      addDelta(tx.account, -(amt + fee - disc), cur);
-      const inAmt = Number(tx.toAmount) > 0 ? Number(tx.toAmount) : amt;
-      const inCur = tx.toCurrency || cur;
-      const inFee = Math.abs(Number(tx.toFee || 0));
-      if (tx.toAccount) addDelta(tx.toAccount, inAmt - inFee, inCur);
-    }
+    const deltas = computeSingleTxAccountDeltas(tx, accCurMap, rates);
+    Object.entries(deltas).forEach(([acc, delta]) => {
+      monthDelta[acc] = round2((monthDelta[acc] || 0) + delta);
+    });
   });
 
   const snapshots = {};
@@ -908,7 +932,10 @@ export function computeCardStatementStatus(cardAcc, allTxs, nowDate = new Date()
     return new Date(y, m0, Math.min(d, last));
   };
   const y = nowDate.getFullYear(), m = nowDate.getMonth(), day = nowDate.getDate();
-  const lastCloseDate = day >= closingDay ? clampDay(y, m, closingDay) : clampDay(y, m - 1, closingDay);
+  const today0Date = new Date(y, m, day);
+  // 修正 2/28、4/30 等小月遇結帳日 29-31 號：先以本月實際夾緊日期判斷是否已達結帳日
+  const thisMonthClose = clampDay(y, m, closingDay);
+  const lastCloseDate = today0Date >= thisMonthClose ? thisMonthClose : clampDay(y, m - 1, closingDay);
   const prevCloseDate = clampDay(lastCloseDate.getFullYear(), lastCloseDate.getMonth() - 1, closingDay);
   const nextCloseDate = clampDay(lastCloseDate.getFullYear(), lastCloseDate.getMonth() + 1, closingDay);
 
@@ -921,7 +948,7 @@ export function computeCardStatementStatus(cardAcc, allTxs, nowDate = new Date()
 
   const P = fmtLocalIso(prevCloseDate);
   const L = fmtLocalIso(lastCloseDate);
-  const todayIso = fmtLocalIso(nowDate);
+  const todayIso = fmtLocalIso(today0Date);
   const accCur = (typeof cardAcc === "object" && cardAcc?.currency) || detectAccountCurrency(name) || "TWD";
 
   const toCardCur = (amt, cur) => {
@@ -930,9 +957,9 @@ export function computeCardStatementStatus(cardAcc, allTxs, nowDate = new Date()
     return round2(convertCurrency(amt, c, accCur, rates));
   };
 
-  let billed = 0;      // (P, L] 淨刷卡消費
+  let billed = 0;      // (P, L] 淨刷卡消費（含代付轉出）
   let unbilled = 0;    // (L, today] 淨未出帳消費
-  let paidAfter = 0;   // (L, today] 還款入該卡（真正繳本期已出帳帳單）
+  let paidAfter = 0;   // (L, today] 還款入該卡（真正繳本期已出帳帳單，不含未來預排繳款）
 
   (allTxs || []).forEach((tx) => {
     const d = normalizeIsoDate(tx.postDate || tx.date || "");
@@ -942,11 +969,12 @@ export function computeCardStatementStatus(cardAcc, allTxs, nowDate = new Date()
     const isDirectPay = isThisCard && tx.type === "轉入";
 
     if (isPayToCard || isDirectPay) {
-      // 只有結帳日 L 之後的繳款，才算抵扣本期 (P, L] 帳單！
-      if (d > L) {
-        const payAmt = isPayToCard
-          ? toCardCur(Number(tx.toAmount) > 0 ? Number(tx.toAmount) : Math.abs(Number(tx.amount || 0)), tx.toCurrency || tx.currency)
-          : toCardCur(Math.abs(Number(tx.amount || 0)), tx.currency);
+      // 只有「結帳日 L 之後且 <= 今日」的繳款，才算抵扣本期 (P, L] 帳單！
+      if (d > L && d <= todayIso) {
+        const rawPay = isPayToCard
+          ? (Number(tx.toAmount) > 0 ? Number(tx.toAmount) : Math.abs(Number(tx.amount || 0))) - Math.abs(Number(tx.toFee || 0))
+          : Math.abs(Number(tx.amount || 0)) - Math.abs(Number(tx.fee || 0));
+        const payAmt = toCardCur(Math.max(0, rawPay), isPayToCard ? (tx.toCurrency || tx.currency) : tx.currency);
         paidAfter = round2(paidAfter + payAmt);
       }
       return;
@@ -956,10 +984,10 @@ export function computeCardStatementStatus(cardAcc, allTxs, nowDate = new Date()
     const net = getNetTxAmount(tx);
     const val = toCardCur(net, tx.currency);
 
-    if (tx.type === "支出" || tx.type === "應付款項") {
+    if (tx.type === "支出" || tx.type === "應付款項" || tx.type === "轉出" || tx.type === "轉帳") {
       if (d <= L) billed = round2(billed + val);
       else if (d <= todayIso) unbilled = round2(unbilled + val);
-    } else if (tx.type === "退款" || tx.type === "收入") {
+    } else if (tx.type === "退款" || tx.type === "收入" || tx.type === "應收款項") {
       if (d <= L) billed = round2(billed - val);
       else if (d <= todayIso) unbilled = round2(unbilled - val);
     }
@@ -968,7 +996,7 @@ export function computeCardStatementStatus(cardAcc, allTxs, nowDate = new Date()
   billed = Math.max(0, round2(billed));
   unbilled = Math.max(0, round2(unbilled));
   const owe = Math.max(0, round2(billed - paidAfter));
-  const daysToDue = dueDate ? Math.round((dueDate - new Date(y, m, day)) / 86400000) : null;
+  const daysToDue = dueDate ? Math.round((dueDate - today0Date) / 86400000) : null;
 
   return {
     cardName: name,
@@ -1055,13 +1083,32 @@ export function computeSharedBookSettlement(txs, myEmail, rates = DEFAULT_FOREX_
 }
 
 /**
+ * 推斷帳戶／信用卡所屬類別（嚴格隔離銀行活存、信用卡、證券、電子票證等，杜絕銀行誤合併進信用卡）
+ */
+export function inferAccountCategory(accOrName) {
+  if (accOrName && typeof accOrName === "object" && accOrName.category) {
+    return String(accOrName.category).trim();
+  }
+  const s = String(typeof accOrName === "object" ? (accOrName?.name || "") : (accOrName || "")).trim();
+  if (!s) return "";
+  if (/悠遊卡|一卡通|icash|愛金卡|交通卡|Suica|ICOCA|PASMO/i.test(s)) return "電子票證";
+  if (/信用卡|簽帳卡|金融卡|聯名卡|御璽|鈦金|無限卡|世界卡|Unicard|CUBE|DaWAY|GoGo|FlyGo|賴點|玫瑰|秀泰|MY購|J卡|黑狗|白狗|VISA|Mastercard|JCB|卡[\s)）】]*$/i.test(s)) return "信用卡";
+  if (/LINE\s?PAY|街口|全支付|台灣Pay|悠遊付|橘子支付|Apple\s?Pay|支付/i.test(s)) return "電子支付";
+  if (/證券|交割|Firstrade|IBKR|複委託|股票|存股/i.test(s)) return "證券";
+  if (/房貸|基金|專戶|定存|保單/i.test(s)) return "專戶";
+  if (/現金|錢包|皮夾|零用/i.test(s)) return "現金";
+  if (/銀行|商銀|活存|薪轉|網銀|Richart|KOKO|將來|樂天|郵局|農會|合庫/i.test(s)) return "銀行";
+  return "";
+}
+
+/**
  * 智慧模糊比對帳戶／信用卡名稱（供 CSV 匯入批次對應與既有帳戶批次合併使用）
  */
 function normalizeAccToken(name) {
   return String(name || "")
     .toLowerCase()
     .replace(/[\s\-_()（）【】\[\]·•・]/g, "")
-    .replace(/(銀行|商銀|商業銀行|信用卡|金融卡|簽帳卡|現金帳戶|活存|帳戶|錢包|卡)$/g, "")
+    .replace(/(商業銀行|銀行|商銀|信用卡|金融卡|簽帳卡|現金帳戶|活存|帳戶|錢包|卡)$/g, "")
     .trim();
 }
 
@@ -1085,15 +1132,24 @@ function diceSimilarity(a, b) {
   return (2 * overlap) / ((a.length - 1) + (b.length - 1));
 }
 
-export function computeAccountSimilarity(nameA, nameB) {
+export function computeAccountSimilarity(nameA, nameB, catA = "", catB = "") {
   const rawA = String(nameA || "").trim().toLowerCase();
   const rawB = String(nameB || "").trim().toLowerCase();
   if (!rawA || !rawB) return 0;
   if (rawA === rawB) return 1;
+
+  // 嚴格類別隔離：不同屬性帳戶（如 銀行 vs 信用卡、銀行 vs 證券）絕不建議合併！
+  const cA = catA || inferAccountCategory(nameA);
+  const cB = catB || inferAccountCategory(nameB);
+  if (cA && cB && cA !== cB) return 0;
+
   const nA = normalizeAccToken(rawA);
   const nB = normalizeAccToken(rawB);
   if (nA && nB && nA === nB) return 0.94;
-  if (nA && nB && nA.length >= 2 && nB.length >= 2 && (nA.includes(nB) || nB.includes(nA))) {
+  // 僅當較短詞 >= 3 字元（避免只憑 2 字銀行名「玉山」「國泰」誤判不同卡別）才視為包含近似
+  const minLen = Math.min(nA.length, nB.length);
+  const maxLen = Math.max(nA.length, nB.length);
+  if (nA && nB && minLen >= 3 && (minLen / maxLen) >= 0.6 && (nA.includes(nB) || nB.includes(nA))) {
     return 0.85;
   }
   return Math.max(diceSimilarity(rawA, rawB), diceSimilarity(nA, nB));
@@ -1101,40 +1157,46 @@ export function computeAccountSimilarity(nameA, nameB) {
 
 /**
  * 匯入 CSV 時，針對「尚未完全同名」的匯入帳戶／信用卡產生批次處理建議：
- * 回傳 [{ incomingName, incomingCurrency, suggestedAction: 'merge'|'create', suggestedTarget, score, reason }]
+ * 回傳 [{ incomingName, incomingCurrency, incomingCategory, suggestedAction: 'merge'|'create', suggestedTarget, score, reason }]
  */
 export function suggestSimilarAccountMatches(incomingAccNames, existingAccounts, incomingCurrencies = {}) {
-  const existing = (existingAccounts || []).map((a) => ({
-    name: typeof a === "string" ? a : a.name,
-    currency: (typeof a === "object" && a.currency) || detectAccountCurrency(typeof a === "string" ? a : a.name) || "TWD",
-    cat: (typeof a === "object" && a.cat) || ""
-  })).filter((a) => a.name);
+  const existing = (existingAccounts || []).map((a) => {
+    const nm = typeof a === "string" ? a : a?.name;
+    return {
+      name: nm,
+      currency: (typeof a === "object" && a?.currency) || detectAccountCurrency(nm) || "TWD",
+      category: inferAccountCategory(a)
+    };
+  }).filter((a) => a.name);
   const exactSet = new Set(existing.map((a) => a.name));
 
   const suggestions = [];
   (incomingAccNames || []).forEach((incName) => {
     if (!incName || exactSet.has(incName)) return;
     const incCur = incomingCurrencies[incName] || detectAccountCurrency(incName) || "TWD";
+    const incCat = inferAccountCategory(incName);
     let best = null;
     let bestScore = 0;
     for (const ex of existing) {
-      let score = computeAccountSimilarity(incName, ex.name);
-      if (ex.currency !== incCur) score *= 0.65; // 跨幣別降低誤合併風險
+      // 跨幣別與跨類別（銀行 ↔ 信用卡）絕不建議合併
+      if (ex.currency !== incCur) continue;
+      const score = computeAccountSimilarity(incName, ex.name, incCat, ex.category);
       if (score > bestScore) {
         bestScore = score;
         best = ex;
       }
     }
-    const isStrongMatch = best && bestScore >= 0.62;
+    const isStrongMatch = best && bestScore >= 0.72;
     suggestions.push({
       incomingName: incName,
       incomingCurrency: incCur,
+      incomingCategory: incCat || "銀行",
       suggestedAction: isStrongMatch ? "merge" : "create",
       suggestedTarget: isStrongMatch ? best.name : "",
       score: Math.round(bestScore * 100),
       reason: isStrongMatch
-        ? `與既有「${best.name}」相似度 ${Math.round(bestScore * 100)}%（建議合併避免重複）`
-        : "無相近既有帳戶（建議建立新帳戶）"
+        ? `同類別（${best.category || incCat || "相同"}）且與既有「${best.name}」相似度 ${Math.round(bestScore * 100)}%（建議合併避免重複）`
+        : "無同類型相近既有帳戶（建議建立新帳戶）"
     });
   });
   return suggestions;
@@ -1142,46 +1204,67 @@ export function suggestSimilarAccountMatches(incomingAccNames, existingAccounts,
 
 /**
  * 掃描既有帳戶清單中的「疑似重複帳戶／信用卡」供批次合併
+ * - 嚴格限定同幣別、同類別（絕不把銀行建議合併到信用卡）
+ * - 防循環／重複配對：每個帳戶僅會出現在最多一組建議中
  */
 export function suggestExistingDuplicateAccounts(accounts) {
   const list = (accounts || []).filter((a) => a && a.name);
-  const pairs = [];
-  const used = new Set();
+  const candidates = [];
   for (let i = 0; i < list.length; i++) {
-    if (used.has(i)) continue;
     for (let j = i + 1; j < list.length; j++) {
-      if (used.has(j)) continue;
       const a = list[i], b = list[j];
-      if ((a.currency || "TWD") !== (b.currency || "TWD")) continue;
-      const score = computeAccountSimilarity(a.name, b.name);
-      if (score >= 0.68) {
-        // 優先保留有卡片設定或名稱較簡短清晰者為目標
-        const aKeepScore = (a.card ? 2 : 0) + (a.values?.some((v) => v !== 0) ? 1 : 0);
-        const bKeepScore = (b.card ? 2 : 0) + (b.values?.some((v) => v !== 0) ? 1 : 0);
-        const target = aKeepScore >= bKeepScore ? a.name : b.name;
-        const source = target === a.name ? b.name : a.name;
-        pairs.push({
-          source,
-          target,
-          currency: a.currency || "TWD",
-          score: Math.round(score * 100),
-          reason: `同幣別且名稱相似度 ${Math.round(score * 100)}%`
-        });
-        used.add(j);
+      const curA = a.currency || detectAccountCurrency(a.name) || "TWD";
+      const curB = b.currency || detectAccountCurrency(b.name) || "TWD";
+      if (curA !== curB) continue;
+      const catA = inferAccountCategory(a);
+      const catB = inferAccountCategory(b);
+      if (catA && catB && catA !== catB) continue;
+      const score = computeAccountSimilarity(a.name, b.name, catA, catB);
+      if (score >= 0.72) {
+        candidates.push({ i, j, a, b, cur: curA, cat: catA || catB || "帳戶", score });
       }
     }
   }
+  candidates.sort((x, y) => y.score - x.score);
+
+  const pairs = [];
+  const used = new Set();
+  for (const c of candidates) {
+    if (used.has(c.i) || used.has(c.j)) continue;
+    const { a, b, cur, cat, score } = c;
+    const aKeepScore = (a.card || a.closingDay ? 2 : 0) + (a.values?.some((v) => v !== 0) ? 1 : 0);
+    const bKeepScore = (b.card || b.closingDay ? 2 : 0) + (b.values?.some((v) => v !== 0) ? 1 : 0);
+    const target = aKeepScore >= bKeepScore ? a.name : b.name;
+    const source = target === a.name ? b.name : a.name;
+    pairs.push({
+      source,
+      target,
+      currency: cur,
+      category: cat,
+      score: Math.round(score * 100),
+      autoCheck: score >= 0.90,
+      reason: `同類別（${cat}）、同幣別且相似度 ${Math.round(score * 100)}%`
+    });
+    used.add(c.i);
+    used.add(c.j);
+  }
   return pairs;
+}
+
+function normTimeHHMM(t) {
+  const m = String(t || "").trim().match(/^(\d{1,2}):(\d{2})/);
+  return m ? `${m[1].padStart(2, "0")}:${m[2]}` : "";
 }
 
 /**
  * Multiset（多重集計數）CSV 重複分類器：
  * - 不會錯誤刪除「同一份 CSV 內同日搭兩次捷運」的合法多筆交易！
- * - 將匯入列分為：clean（直接匯入）、exactDup（與雲端既有紀錄高度重複，預設建議略過）、suspectDup（疑似重複，供批次選擇）
+ * - 採用「分（cents = *100）」精度＋幣別＋轉入帳戶，避免美金小數點或不同對象轉帳誤撞！
  */
 export function classifyCsvDuplicates(incomingRecords, existingRecords) {
-  const exactKey = (r) => `${normalizeIsoDate(r.date)}|${r.time || ""}|${r.type}|${r.account}|${r.toAccount || ""}|${Math.round(Math.abs(Number(r.amount || 0)))}|${String(r.name || "").trim()}`;
-  const looseKey = (r) => `${normalizeIsoDate(r.date)}|${r.type}|${r.account}|${Math.round(Math.abs(Number(r.amount || 0)))}`;
+  const amtCents = (r) => Math.round(Math.abs(Number(r.amount || 0)) * 100);
+  const exactKey = (r) => `${normalizeIsoDate(r.date)}|${normTimeHHMM(r.time)}|${r.type}|${r.account}|${r.toAccount || ""}|${(r.currency || "TWD").toUpperCase()}|${amtCents(r)}|${String(r.name || "").trim()}`;
+  const looseKey = (r) => `${normalizeIsoDate(r.date)}|${r.type}|${r.account}|${r.toAccount || ""}|${(r.currency || "TWD").toUpperCase()}|${amtCents(r)}`;
 
   const existingExactCounts = new Map();
   const existingLooseCounts = new Map();
@@ -1209,7 +1292,7 @@ export function classifyCsvDuplicates(incomingRecords, existingRecords) {
     const remLoose = existingLooseCounts.get(lk) || 0;
     if (remLoose > 0) {
       existingLooseCounts.set(lk, remLoose - 1);
-      suspectDups.push({ record: r, recommended: "skip", reason: "同日、同帳戶、同金額（名稱或時間略有差異）" });
+      suspectDups.push({ record: r, recommended: "skip", reason: "同日、同帳戶、同幣別、同金額（名稱或時間略有差異）" });
       return;
     }
     clean.push(r);
@@ -1219,13 +1302,14 @@ export function classifyCsvDuplicates(incomingRecords, existingRecords) {
 }
 
 /**
- * O(N) 重複交易群組偵測（以 date|type|account|roundedAmount 分桶取代 O(N^2)）
+ * O(N) 重複交易群組偵測（以 date|type|account|toAccount|currency|amountCents 分桶取代 O(N^2)）
  */
 export function findDuplicateGroupsFast(txList) {
   const buckets = new Map();
   (txList || []).forEach((tx) => {
     if (!tx) return;
-    const key = `${normalizeIsoDate(tx.date || "")}|${tx.type || ""}|${tx.account || ""}|${Math.round(Math.abs(Number(tx.amount || 0)))}`;
+    const cents = Math.round(Math.abs(Number(tx.amount || 0)) * 100);
+    const key = `${normalizeIsoDate(tx.date || "")}|${tx.type || ""}|${tx.account || ""}|${tx.toAccount || ""}|${(tx.currency || "TWD").toUpperCase()}|${cents}`;
     if (!buckets.has(key)) buckets.set(key, []);
     buckets.get(key).push(tx);
   });

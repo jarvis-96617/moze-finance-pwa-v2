@@ -5,7 +5,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-auth.js";
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  doc, getDoc, getDocFromCache, setDoc, deleteDoc, collection, query, where, getDocs, addDoc, writeBatch, arrayUnion
+  doc, getDoc, getDocFromCache, setDoc, deleteDoc, collection, query, where, getDocs, addDoc, writeBatch, arrayUnion, deleteField
 } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-firestore.js";
 import {
   esc, isValidGasUrl, round2, fmtLocalIso, normalizeIsoDate, getCurrentRocMonthLabel,
@@ -15,7 +15,7 @@ import {
   estimateLoanPaymentSplit, getLoanRateForMonth, refreshIcons,
   computeSingleTxAccountDeltas, computeSharedBookSettlement, txToTwdLocked,
   suggestExistingDuplicateAccounts, sparkQuota
-} from "./utils.js";
+} from "./utils.js?v=2";
 
 window.__finModuleOK = true;
 const firebaseConfig = {
@@ -193,13 +193,24 @@ async function setAccountFlags(accName, patch = {}) {
   }
   const acc = (globalData?.assets?.accounts || []).find(a => a.name === accName);
   if (!acc) return false;
+  const prevExcl = acc.excludeFromTotal;
+  const prevArch = acc.archived;
   if (patch.excludeFromTotal !== undefined) acc.excludeFromTotal = !!patch.excludeFromTotal;
   if (patch.archived !== undefined) acc.archived = !!patch.archived;
   try {
-    await saveOverviewCloud();
+    const saved = await saveOverviewCloud();
+    if (saved === false) {
+      acc.excludeFromTotal = prevExcl;
+      acc.archived = prevArch;
+      renderAll();
+      return false;
+    }
     renderAll();
     return true;
   } catch (e) {
+    acc.excludeFromTotal = prevExcl;
+    acc.archived = prevArch;
+    renderAll();
     window.showToast("儲存帳戶設定失敗", true);
     return false;
   }
@@ -239,56 +250,76 @@ function mergeTxById(existingList, incomingDocs) {
   return Array.from(map.values());
 }
 
+const inFlightMonthFetches = new Map();
+
 async function fetchMonthTransactions(bookId, ymPrefix, force = false) {
   if (!currentUser || !ymPrefix) return;
   const uid = currentUser.uid;
-  const isShared = bookId && bookId !== "personal";
+  const normBook = bookId || "personal";
+  const isShared = normBook !== "personal";
 
   if (!isShared) {
     if (allPersonalFetched && !force) return;
     if (loadedPersonalMonths.has(ymPrefix) && !force) return;
-    const qMonth = query(
-      collection(db, "users", uid, "transactions"),
-      where("date", ">=", `${ymPrefix}-01`),
-      where("date", "<=", `${ymPrefix}-31`)
-    );
-    const snap = await getDocs(qMonth);
-    sparkQuota.recordRead(Math.max(1, snap.docs.length));
-    if (!currentUser || currentUser.uid !== uid) return;
-    const rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    if (force) {
-      personalTx = personalTx.filter(t => !String(t.date || "").startsWith(ymPrefix));
-    }
-    personalTx = mergeTxById(personalTx, rows);
-    loadedPersonalMonths.add(ymPrefix);
   } else {
-    if (allSharedFetched.has(bookId) && !force) {
-      if (activeBookId === bookId) syncActiveSharedTxAlias();
+    if (allSharedFetched.has(normBook) && !force) {
+      if (activeBookId === normBook) syncActiveSharedTxAlias();
       return;
     }
-    let bookSet = loadedSharedMonths.get(bookId);
-    if (!bookSet) { bookSet = new Set(); loadedSharedMonths.set(bookId, bookSet); }
-    if (bookSet.has(ymPrefix) && !force) {
-      if (activeBookId === bookId) syncActiveSharedTxAlias();
+    const existingSet = loadedSharedMonths.get(normBook);
+    if (existingSet && existingSet.has(ymPrefix) && !force) {
+      if (activeBookId === normBook) syncActiveSharedTxAlias();
       return;
     }
-    const qMonth = query(
-      collection(db, "sharedBooks", bookId, "transactions"),
-      where("date", ">=", `${ymPrefix}-01`),
-      where("date", "<=", `${ymPrefix}-31`)
-    );
-    const snap = await getDocs(qMonth);
-    sparkQuota.recordRead(Math.max(1, snap.docs.length));
-    if (!currentUser || currentUser.uid !== uid) return;
-    const rows = snap.docs.map(d => ({ id: d.id, ...d.data(), _book: bookId }));
-    let curList = sharedTxByBook.get(bookId) || [];
-    if (force) {
-      curList = curList.filter(t => !String(t.date || "").startsWith(ymPrefix));
-    }
-    sharedTxByBook.set(bookId, mergeTxById(curList, rows));
-    bookSet.add(ymPrefix);
-    if (activeBookId === bookId) syncActiveSharedTxAlias();
   }
+
+  const inflightKey = `${uid}|${normBook}|${ymPrefix}|${force ? "1" : "0"}`;
+  if (inFlightMonthFetches.has(inflightKey)) {
+    return inFlightMonthFetches.get(inflightKey);
+  }
+
+  const task = (async () => {
+    if (!isShared) {
+      const qMonth = query(
+        collection(db, "users", uid, "transactions"),
+        where("date", ">=", `${ymPrefix}-01`),
+        where("date", "<=", `${ymPrefix}-31`)
+      );
+      const snap = await getDocs(qMonth);
+      sparkQuota.recordRead(Math.max(1, snap.docs.length));
+      if (!currentUser || currentUser.uid !== uid) return;
+      const rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (force) {
+        personalTx = personalTx.filter(t => !String(t.date || "").startsWith(ymPrefix));
+      }
+      personalTx = mergeTxById(personalTx, rows);
+      loadedPersonalMonths.add(ymPrefix);
+    } else {
+      let bookSet = loadedSharedMonths.get(normBook);
+      if (!bookSet) { bookSet = new Set(); loadedSharedMonths.set(normBook, bookSet); }
+      const qMonth = query(
+        collection(db, "sharedBooks", normBook, "transactions"),
+        where("date", ">=", `${ymPrefix}-01`),
+        where("date", "<=", `${ymPrefix}-31`)
+      );
+      const snap = await getDocs(qMonth);
+      sparkQuota.recordRead(Math.max(1, snap.docs.length));
+      if (!currentUser || currentUser.uid !== uid) return;
+      const rows = snap.docs.map(d => ({ id: d.id, ...d.data(), _book: normBook }));
+      let curList = sharedTxByBook.get(normBook) || [];
+      if (force) {
+        curList = curList.filter(t => !String(t.date || "").startsWith(ymPrefix));
+      }
+      sharedTxByBook.set(normBook, mergeTxById(curList, rows));
+      bookSet.add(ymPrefix);
+      if (activeBookId === normBook) syncActiveSharedTxAlias();
+    }
+  })().finally(() => {
+    inFlightMonthFetches.delete(inflightKey);
+  });
+
+  inFlightMonthFetches.set(inflightKey, task);
+  return task;
 }
 
 async function ensureAllSharedBooksMonthLoaded(ymPrefix, force = false) {
@@ -335,11 +366,12 @@ async function ensureCurrentSelectedMonthLoaded(force = false) {
   const mLabel = selectMonth?.options?.[selectMonth.selectedIndex]?.text || "";
   const ym = monthLabelToYmPrefix(mLabel);
   if (!ym) return;
-  // 帳務準則 #2：無論停在個人或共同帳本，都以 Spark 友善單月查詢同步載入個人與所有共同帳本當月明細
+  const hasActiveInList = sharedBooks.some(b => b?.id === activeBookId);
+  // 帳務準則 #2：以單月查詢＋in-flight 去重同步載入個人與所有共同帳本當月明細（絕不並發重複查 2 次）
   await Promise.all([
     fetchMonthTransactions("personal", ym, force),
     ensureAllSharedBooksMonthLoaded(ym, force),
-    activeBookId !== "personal" ? fetchMonthTransactions(activeBookId, ym, force) : Promise.resolve()
+    (activeBookId !== "personal" && !hasActiveInList) ? fetchMonthTransactions(activeBookId, ym, force) : Promise.resolve()
   ]);
   syncActiveSharedTxAlias();
 }
@@ -357,8 +389,13 @@ async function ensureRecentSixMonthsLoaded() {
 }
 
 let projectMonthsLoading = false;
-async function ensureProjectWindowMonthsLoaded() {
+async function ensureProjectWindowMonthsLoaded(allowUnlimitedScan = false) {
   if (!currentUser || !projects.length || projectMonthsLoading) return;
+  // Spark 免費額度防護：僅在「統計分頁」或「專案頁」可見時才自動拉取跨月專案明細，避免首頁啟動無謂掃 12 個月
+  const statsVisible = !document.getElementById("tab-stats")?.classList.contains("hidden");
+  const projPageVisible = !document.getElementById("project-page")?.classList.contains("hidden");
+  if (!allowUnlimitedScan && !statsVisible && !projPageVisible) return;
+
   const neededYms = new Set();
   const now = new Date();
   const nowYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
@@ -380,9 +417,9 @@ async function ensureProjectWindowMonthsLoaded() {
       m++; if (m > 12) { m = 1; y++; }
     }
   });
-  // 不限日期專案亦載入最近 12 個月歷史明細，避免金額短少
-  if (hasUnlimitedProject) {
-    (globalData?.assets?.months || []).slice(-12).forEach(lbl => {
+  // 不限日期專案在專案頁／統計頁打開時最多補載近 6 個月（避免每次重整狂掃 12 個月爆 Spark 讀取額度）
+  if (hasUnlimitedProject && (allowUnlimitedScan || projPageVisible || statsVisible)) {
+    (globalData?.assets?.months || []).slice(-6).forEach(lbl => {
       const ym = monthLabelToYmPrefix(lbl);
       if (ym && ym <= nowYm) neededYms.add(ym);
     });
@@ -473,7 +510,7 @@ async function cascadePastMonthDelta(txIsoDate, accountDeltas, opts = {}) {
     normalizeOverviewArrays(globalData);
     saveOfflineOverviewMirror();
     if (!opts.skipCloudSave && currentUser) {
-      saveOverviewCloud().catch(() => {});
+      await saveOverviewCloud().catch(() => {});
     }
   }
   return touchedMonths;
@@ -487,7 +524,8 @@ window.__FINANCE_APP__ = {
     currentUser: getEffectiveUser(), userProfile, globalData, hiddenAccounts, portfolioByMonth,
     categories, projects, presetCombos, subscriptions, loans, notifyRules: notifyRulesCache,
     sharedBooks, activeBookId, personalTx, sharedTx, allSharedTx: getAllSharedTxList(),
-    forexRates, sparkQuota: sparkQuota.getStats()
+    forexRates, sparkQuota: sparkQuota.getStats(),
+    allPersonalFetched
   }),
   reloadAll: async () => {
     loadedPersonalMonths.clear();
@@ -499,13 +537,18 @@ window.__FINANCE_APP__ = {
     await loadAllCloudData();
   },
   ensureMonthLoaded: async (ymPrefix, force = false) => {
+    const hasActiveInList = sharedBooks.some(b => b?.id === activeBookId);
     await Promise.all([
       fetchMonthTransactions("personal", ymPrefix, force),
       ensureAllSharedBooksMonthLoaded(ymPrefix, force),
-      activeBookId !== "personal" ? fetchMonthTransactions(activeBookId, ymPrefix, force) : Promise.resolve()
+      (activeBookId !== "personal" && !hasActiveInList) ? fetchMonthTransactions(activeBookId, ymPrefix, force) : Promise.resolve()
     ]);
     syncActiveSharedTxAlias();
     renderAll();
+  },
+  ensureAllSharedBooksMonthLoaded: async (ymPrefix, force = false) => {
+    await ensureAllSharedBooksMonthLoaded(ymPrefix, force);
+    syncActiveSharedTxAlias();
   },
   ensureBookMonthLoaded: async (bookId, ymPrefix, force = false) => {
     await fetchMonthTransactions(bookId || "personal", ymPrefix, force);
@@ -553,6 +596,19 @@ window.__FINANCE_APP__ = {
       if (bookId === activeBookId) syncActiveSharedTxAlias();
     }
     renderAll();
+  },
+  removeLocalTxBatch: (txIds, bookId = activeBookId, shouldRender = false) => {
+    if (!Array.isArray(txIds) || !txIds.length) return;
+    const idSet = new Set(txIds.filter(Boolean));
+    if (!idSet.size) return;
+    if (!bookId || bookId === "personal") {
+      personalTx = personalTx.filter(t => !idSet.has(t.id));
+    } else {
+      const prev = sharedTxByBook.get(bookId) || [];
+      sharedTxByBook.set(bookId, prev.filter(t => !idSet.has(t.id)));
+      if (bookId === activeBookId) syncActiveSharedTxAlias();
+    }
+    if (shouldRender) renderAll();
   },
   cascadePastMonthDelta: (txIsoDate, deltas, opts) => cascadePastMonthDelta(txIsoDate, deltas, opts),
   jumpToCurrentMonth: () => {
@@ -668,22 +724,37 @@ setTimeout(bootOfflineCachePreview, 120);
 window.addEventListener("offline", bootOfflineCachePreview);
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") {
-    [
-      "book-picker-modal", "manage-modal", "stock-modal", "salary-modal", "accounts-modal",
-      "add-account-modal", "qe-modal", "drafts-modal", "csv-modal", "wizard-modal", "invoice-modal",
-      "photo-modal", "onboarding-modal", "privacy-modal", "feedback-modal", "delete-account-modal",
-      "profile-modal", "cat-ai-key-modal", "sub-manager-modal", "loan-modal", "project-page",
-      "theme-picker-modal", "feat-sheet", "notif-page", "health-check-modal"
-    ].forEach(id => {
-      document.getElementById(id)?.classList.add("hidden");
-    });
-    [
-      "merge-accounts-modal", "acc-tx-detail-sheet", "acc-adj-sheet", "month-summary-detail-sheet",
-      "dedup-tx-modal", "qe-inv-sim-modal", "csv-dup-confirm-modal", "csv-export-choice", "qe-lightbox"
-    ].forEach(id => {
-      document.getElementById(id)?.remove();
-    });
+  if (e.key !== "Escape" || e.defaultPrevented) return;
+  // 若 App 鎖或帶 Promise 的批次確認視窗正在顯示，絕不由全域 Escape 強制關閉（由各元件自行處理）
+  if (document.getElementById("lock-screen")) return;
+  if (document.getElementById("csv-acc-map-modal") || document.getElementById("csv-dup-confirm-modal")) return;
+
+  const removableIds = [
+    "qe-lightbox", "qe-inv-sim-modal", "moze-recon-modal", "csv-export-choice",
+    "acc-adj-sheet", "dedup-tx-modal", "merge-accounts-modal", "month-summary-detail-sheet", "acc-tx-detail-sheet"
+  ];
+  for (const id of removableIds) {
+    const el = document.getElementById(id);
+    if (el && !el.classList.contains("hidden")) {
+      el.remove();
+      e.preventDefault();
+      return;
+    }
+  }
+  const hideableIds = [
+    "cat-ai-key-modal", "add-account-modal", "feat-sheet", "qe-modal", "health-check-modal",
+    "invoice-modal", "photo-modal", "wizard-modal", "csv-modal", "drafts-modal",
+    "stock-modal", "salary-modal", "accounts-modal", "sub-manager-modal", "loan-modal",
+    "theme-picker-modal", "profile-modal", "delete-account-modal", "feedback-modal", "privacy-modal",
+    "book-picker-modal", "manage-modal", "project-page", "notif-page"
+  ];
+  for (const id of hideableIds) {
+    const el = document.getElementById(id);
+    if (el && !el.classList.contains("hidden")) {
+      el.classList.add("hidden");
+      e.preventDefault();
+      return;
+    }
   }
 });
 
@@ -818,12 +889,20 @@ document.getElementById("btn-export-full-json")?.addEventListener("click", async
       }
     } catch (e) {}
 
-    // 抓取所有已加入共同帳本的完整明細
+    // 抓取所有已加入共同帳本的完整明細（優先複用快取節省 Spark 讀取額度）
     const sharedBooksTransactions = {};
     for (const sb of (sharedBooks || [])) {
       try {
-        const sSnap = await getDocs(collection(db, "sharedBooks", sb.id, "transactions"));
-        sharedBooksTransactions[sb.id] = sSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        if (allSharedFetched.has(sb.id) && sharedTxByBook.has(sb.id)) {
+          sharedBooksTransactions[sb.id] = (sharedTxByBook.get(sb.id) || []).map(({ _book, ...rest }) => rest);
+        } else {
+          const sSnap = await getDocs(collection(db, "sharedBooks", sb.id, "transactions"));
+          sparkQuota.recordRead(Math.max(1, sSnap.docs.length));
+          const rows = sSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          sharedBooksTransactions[sb.id] = rows;
+          sharedTxByBook.set(sb.id, rows.map(r => ({ ...r, _book: sb.id })));
+          allSharedFetched.add(sb.id);
+        }
       } catch (e) {}
     }
 
@@ -1616,7 +1695,8 @@ async function applySalaryEditor() {
     while (s[it.id].length < n) s[it.id].push(0);
     s[it.id][mIdx] = Number(vals[it.id]) || 0;
   });
-  deleted.forEach(id => { s[id] = []; });
+  const deletedIds = Array.from(deleted || []);
+  deletedIds.forEach(id => { delete s[id]; });
   globalData.salaryItems = items.map(it => ({
     id: it.id,
     name: String(it.name || "").trim() || "未命名項目",
@@ -1624,7 +1704,10 @@ async function applySalaryEditor() {
     hidden: !!it.hidden
   }));
   for (let i = 0; i < n; i++) syncSalaryTotals(i);
-  try { await saveOverviewCloud(); } catch (e) { return window.showToast("儲存失敗，請檢查網路後再試", true); }
+  try {
+    const saved = await saveOverviewCloud({ deletedSalaryKeys: deletedIds });
+    if (saved === false) return;
+  } catch (e) { return window.showToast("儲存失敗，請檢查網路後再試", true); }
   document.getElementById("salary-modal").classList.add("hidden");
   salDraft = null;
   renderAll();
@@ -1670,52 +1753,73 @@ async function syncMonthsWithTransactions() {
 }
 
 let hasUserSelectedMonthOnce = false;
+let overviewSaveChain = Promise.resolve();
 
-async function saveOverviewCloud(opts = {}) {
-  if (!currentUser) throw new Error("尚未取得登入階段，請確認網路與登入狀態");
-  if (!globalData) throw new Error("找不到資產資料");
-  normalizeOverviewArrays(globalData);
-  const ref = doc(db, "users", currentUser.uid, "overview", "latest");
+function saveOverviewCloud(opts = {}) {
+  const run = async () => {
+    if (!currentUser) throw new Error("尚未取得登入階段，請確認網路與登入狀態");
+    if (!globalData) throw new Error("找不到資產資料");
+    normalizeOverviewArrays(globalData);
+    const ref = doc(db, "users", currentUser.uid, "overview", "latest");
 
-  // 帳務準則 #5：多裝置同步防覆蓋（線上時檢查遠端 _rev 是否已被另一台裝置更新）
-  if (navigator.onLine && !opts.forceOverwrite && overviewLoadedRev > 0) {
-    try {
-      const remoteSnap = await getDoc(ref);
-      sparkQuota.recordRead(1);
-      const remoteRev = remoteSnap.exists() ? Number(remoteSnap.data()?._rev || 0) : 0;
-      if (remoteRev > overviewLoadedRev) {
-        const overwrite = confirm(
-          `偵測到另一台裝置已更新雲端帳戶總覽（雲端版本 #${remoteRev}，本機版本 #${overviewLoadedRev}）。\n\n按「確定」以本機內容覆蓋雲端；按「取消」保留雲端最新版並重新載入。`
-        );
-        if (!overwrite) {
-          const ov = remoteSnap.data();
-          if (ov && Array.isArray(ov.assets?.months)) {
-            globalData = normalizeOverviewArrays(ov);
-            overviewLoadedRev = remoteRev;
-            saveOfflineOverviewMirror();
-            populateMonthsDropdown();
-            renderAll();
+    // 帳務準則 #5：多裝置同步防覆蓋（線上時檢查遠端 _rev 是否已被另一台裝置更新）
+    if (navigator.onLine && !opts.forceOverwrite && overviewLoadedRev > 0) {
+      try {
+        const remoteSnap = await getDoc(ref);
+        sparkQuota.recordRead(1);
+        const remoteRev = remoteSnap.exists() ? Number(remoteSnap.data()?._rev || 0) : 0;
+        if (remoteRev > overviewLoadedRev) {
+          const overwrite = confirm(
+            `偵測到另一台裝置已更新雲端帳戶總覽（雲端版本 #${remoteRev}，本機版本 #${overviewLoadedRev}）。\n\n按「確定」以本機內容覆蓋雲端；按「取消」保留雲端最新版並重新載入。`
+          );
+          if (!overwrite) {
+            const ov = remoteSnap.data();
+            if (ov && Array.isArray(ov.assets?.months)) {
+              globalData = normalizeOverviewArrays(ov);
+              overviewLoadedRev = remoteRev;
+              saveOfflineOverviewMirror();
+              populateMonthsDropdown();
+              renderAll();
+            }
+            return false;
           }
-          return false;
+          overviewLoadedRev = remoteRev;
         }
-        overviewLoadedRev = remoteRev;
-      }
-    } catch (e) {}
-  }
+      } catch (e) {}
+    }
 
-  overviewLoadedRev = Math.max(overviewLoadedRev, Number(globalData._rev || 0)) + 1;
-  globalData._rev = overviewLoadedRev;
-  globalData._updatedAt = new Date().toISOString();
-  saveOfflineOverviewMirror();
+    overviewLoadedRev = Math.max(overviewLoadedRev, Number(globalData._rev || 0)) + 1;
+    globalData._rev = overviewLoadedRev;
+    globalData._updatedAt = new Date().toISOString();
+    saveOfflineOverviewMirror();
 
-  const writePromise = setDoc(ref, globalData, { merge: true });
-  sparkQuota.recordWrite(1);
-  if (!navigator.onLine) {
-    window.showToast("離線狀態：帳戶總覽已暫存本機，連網後將自動同步");
+    const payload = (Array.isArray(opts.deletedSalaryKeys) && opts.deletedSalaryKeys.length)
+      ? {
+          ...globalData,
+          salary: {
+            ...(globalData.salary || {}),
+            ...Object.fromEntries(opts.deletedSalaryKeys.map(k => [k, deleteField()]))
+          }
+        }
+      : globalData;
+
+    const writePromise = setDoc(ref, payload, { merge: true });
+    sparkQuota.recordWrite(1);
+    if (!navigator.onLine) {
+      writePromise.catch(() => {});
+      window.showToast("離線狀態：帳戶總覽已暫存本機，連網後將自動同步");
+      return true;
+    }
+    writePromise.catch((err) => {
+      console.warn("Background overview sync failed:", err);
+      window.showToast("帳戶總覽背景同步失敗，請確認網路後再試", true);
+    });
+    await Promise.race([writePromise, new Promise(res => setTimeout(res, 5000))]);
     return true;
-  }
-  await Promise.race([writePromise, new Promise(res => setTimeout(res, 5000))]);
-  return true;
+  };
+  const next = overviewSaveChain.then(run, run);
+  overviewSaveChain = next.catch(() => {});
+  return next;
 }
 
 function populateMonthsDropdown() {
@@ -2110,7 +2214,7 @@ function renderAll() {
   renderCustomFunds();
   renderLoansList();
 
-  if (window.lucide) lucide.createIcons();
+  refreshIcons();
   notifyRender();
   try { window.dispatchEvent(new CustomEvent("fin:rendered")); } catch (e) {}
 }
@@ -2347,20 +2451,26 @@ document.getElementById("my-shared-books-list").addEventListener("click", async 
   try {
     if (isOwner) {
       const snap = await getDocs(collection(db, "sharedBooks", id, "transactions"));
+      sparkQuota.recordRead(Math.max(1, snap.docs.length));
       let batch = writeBatch(db), n = 0;
       for (const d of snap.docs) {
         batch.delete(d.ref); n++;
-        if (n % 400 === 0) { await batch.commit(); batch = writeBatch(db); }
+        if (n % 400 === 0) { await batch.commit(); sparkQuota.recordDelete(400); batch = writeBatch(db); }
       }
-      if (n % 400 !== 0) await batch.commit();
+      if (n % 400 !== 0) { await batch.commit(); sparkQuota.recordDelete(n % 400); }
       await deleteDoc(doc(db, "sharedBooks", id));
+      sparkQuota.recordDelete(1);
     } else {
       const members = (b.members || []).filter(u => u !== currentUser.uid);
       const myMail = (currentUser.email || "").toLowerCase();
       const invited = (b.invitedEmails || []).filter(m => String(m).toLowerCase() !== myMail);
       await setDoc(doc(db, "sharedBooks", id), { members, invitedEmails: invited }, { merge: true });
+      sparkQuota.recordWrite(1);
     }
     sharedBooks = sharedBooks.filter(x => x.id !== id);
+    sharedTxByBook.delete(id);
+    loadedSharedMonths.delete(id);
+    allSharedFetched.delete(id);
     if (activeBookId === id) { activeBookId = "personal"; sharedTx = []; }
     populateBookDropdown();
     renderManageModal();
@@ -2489,7 +2599,12 @@ document.getElementById("btn-confirm-add-account").addEventListener("click", asy
       category: cat, name, currency: cur, values: vals,
       ...(cardCfg ? { closingDay: cardCfg.closingDay, dueDay: cardCfg.dueDay, card: cardCfg } : {})
     });
-    await saveOverviewCloud();
+    const saved = await saveOverviewCloud();
+    if (saved === false) {
+      globalData.assets.accounts.pop();
+      renderAll();
+      return;
+    }
     document.getElementById("add-account-modal").classList.add("hidden");
     nameInp.value = "";
     document.getElementById("new-acc-val").value = "0";
@@ -2551,7 +2666,13 @@ async function deleteAccountByName(name) {
   list.splice(idx, 1);
   setLastDeletedAccountSnapshot({ account: removed, index: idx });
   try {
-    await saveOverviewCloud();
+    const saved = await saveOverviewCloud();
+    if (saved === false) {
+      list.splice(Math.min(idx, list.length), 0, removed);
+      setLastDeletedAccountSnapshot(null);
+      renderAll();
+      return false;
+    }
     renderAll();
     window.showToast(`已刪除帳戶「${name}」`, false, () => restoreLastDeletedAccount());
     return true;
@@ -2597,58 +2718,56 @@ async function renameAccountAndCascade(oldName, rawNewName) {
   try {
     const uid = currentUser.uid;
 
-    // 1. 讀取並更新雲端全部個人交易明細
-    const pSnap = await getDocs(collection(db, "users", uid, "transactions"));
+    // 1. 讀取並更新雲端全部個人交易明細（優先複用快取節省 Spark 讀取額度）
+    await fetchAllPersonalTransactions(false);
     const pUpdates = [];
-    pSnap.docs.forEach(d => {
-      const data = d.data();
+    (personalTx || []).forEach(t => {
       const patch = {};
-      if (data.account === oName) patch.account = nName;
-      if (data.toAccount === oName) patch.toAccount = nName;
-      if (Object.keys(patch).length) pUpdates.push({ ref: d.ref, id: d.id, patch });
+      if (t.account === oName) patch.account = nName;
+      if (t.toAccount === oName) patch.toAccount = nName;
+      if (Object.keys(patch).length) pUpdates.push({ ref: doc(db, "users", uid, "transactions", t.id), tx: t, patch });
     });
     for (let i = 0; i < pUpdates.length; i += 400) {
+      const chunk = pUpdates.slice(i, i + 400);
       const batch = writeBatch(db);
-      pUpdates.slice(i, i + 400).forEach(u => batch.update(u.ref, u.patch));
+      chunk.forEach(u => batch.update(u.ref, u.patch));
       await batch.commit();
+      sparkQuota.recordWrite(chunk.length);
     }
-    pUpdates.forEach(u => {
-      const local = personalTx.find(t => t.id === u.id);
-      if (local) Object.assign(local, u.patch);
-    });
+    pUpdates.forEach(u => Object.assign(u.tx, u.patch));
 
     // 2. 更新所有共同帳本的交易明細（僅更新本人付款之紀錄，絕不誤改伴侶帳戶）
     let sharedUpdatedCount = 0;
     const myMailLower = String(currentUser?.email || "").toLowerCase();
     for (const sb of (sharedBooks || [])) {
       try {
-        const sSnap = await getDocs(collection(db, "sharedBooks", sb.id, "transactions"));
-        sparkQuota.recordRead(Math.max(1, sSnap.docs.length));
+        let sRows = sharedTxByBook.get(sb.id);
+        if (!allSharedFetched.has(sb.id) || !sRows) {
+          const sSnap = await getDocs(collection(db, "sharedBooks", sb.id, "transactions"));
+          sparkQuota.recordRead(Math.max(1, sSnap.docs.length));
+          sRows = sSnap.docs.map(d => ({ id: d.id, ...d.data(), _book: sb.id }));
+          sharedTxByBook.set(sb.id, sRows);
+          allSharedFetched.add(sb.id);
+        }
         const sUpdates = [];
-        sSnap.docs.forEach(d => {
-          const data = d.data();
-          const payer = String(data.payerEmail || "").toLowerCase();
+        sRows.forEach(t => {
+          const payer = String(t.payerEmail || "").toLowerCase();
           if (payer && myMailLower && payer !== myMailLower) return;
           const patch = {};
-          if (data.account === oName) patch.account = nName;
-          if (data.toAccount === oName) patch.toAccount = nName;
-          if (Object.keys(patch).length) sUpdates.push({ ref: d.ref, id: d.id, patch });
+          if (t.account === oName) patch.account = nName;
+          if (t.toAccount === oName) patch.toAccount = nName;
+          if (Object.keys(patch).length) sUpdates.push({ ref: doc(db, "sharedBooks", sb.id, "transactions", t.id), tx: t, patch });
         });
         for (let i = 0; i < sUpdates.length; i += 400) {
+          const chunk = sUpdates.slice(i, i + 400);
           const batch = writeBatch(db);
-          sUpdates.slice(i, i + 400).forEach(u => batch.update(u.ref, u.patch));
+          chunk.forEach(u => batch.update(u.ref, u.patch));
           await batch.commit();
-          sparkQuota.recordWrite(Math.min(400, sUpdates.length - i));
+          sparkQuota.recordWrite(chunk.length);
         }
         sharedUpdatedCount += sUpdates.length;
-        const cachedBook = sharedTxByBook.get(sb.id);
-        if (cachedBook) {
-          sUpdates.forEach(u => {
-            const local = cachedBook.find(t => t.id === u.id);
-            if (local) Object.assign(local, u.patch);
-          });
-          if (sb.id === activeBookId) syncActiveSharedTxAlias();
-        }
+        sUpdates.forEach(u => Object.assign(u.tx, u.patch));
+        if (sb.id === activeBookId) syncActiveSharedTxAlias();
       } catch (sbErr) {}
     }
 
@@ -2838,7 +2957,7 @@ function buildAccountsEditor() {
   box.addEventListener("pointercancel", endDrag);
 })();
 
-// 單次讀取雲端明細並批次執行多組帳戶合併（節省 Spark Firestore 讀取額度並保護伴侶紀錄）
+// 單次讀取雲端明細（優先複用快取）並批次執行多組帳戶合併（節省 Spark 額度並保護伴侶紀錄）
 async function executeBatchAccountMerges(pairs, sumSnapshots = true) {
   if (!pairs.length || !currentUser) return { mergedCount: 0, txUpdated: 0 };
   const uid = currentUser.uid;
@@ -2855,68 +2974,65 @@ async function executeBatchAccountMerges(pairs, sumSnapshots = true) {
     return cur;
   };
 
-  // 1. 單次讀取全部個人明細批次改寫
-  const pSnap = await getDocs(collection(db, "users", uid, "transactions"));
-  sparkQuota.recordRead(Math.max(1, pSnap.docs.length));
+  // 1. 優先複用快取，批次改寫個人明細
+  await fetchAllPersonalTransactions(false);
   const pUpdates = [];
-  pSnap.docs.forEach(d => {
-    const data = d.data();
+  (personalTx || []).forEach(t => {
     const patch = {};
-    if (data.account && mapRename.has(data.account)) patch.account = resolveFinal(data.account);
-    if (data.toAccount && mapRename.has(data.toAccount)) patch.toAccount = resolveFinal(data.toAccount);
-    if (Object.keys(patch).length) pUpdates.push({ ref: d.ref, id: d.id, patch });
+    if (t.account && mapRename.has(t.account)) patch.account = resolveFinal(t.account);
+    if (t.toAccount && mapRename.has(t.toAccount)) patch.toAccount = resolveFinal(t.toAccount);
+    if (Object.keys(patch).length) pUpdates.push({ ref: doc(db, "users", uid, "transactions", t.id), tx: t, patch });
   });
   for (let i = 0; i < pUpdates.length; i += 400) {
+    const chunk = pUpdates.slice(i, i + 400);
     const batch = writeBatch(db);
-    pUpdates.slice(i, i + 400).forEach(u => batch.update(u.ref, u.patch));
+    chunk.forEach(u => batch.update(u.ref, u.patch));
     await batch.commit();
-    sparkQuota.recordWrite(Math.min(400, pUpdates.length - i));
+    sparkQuota.recordWrite(chunk.length);
   }
-  pUpdates.forEach(u => {
-    const local = personalTx.find(t => t.id === u.id);
-    if (local) Object.assign(local, u.patch);
-  });
+  pUpdates.forEach(u => Object.assign(u.tx, u.patch));
 
-  // 2. 單次讀取各共同帳本並僅改寫本人付款紀錄
+  // 2. 優先複用快取，僅改寫本人付款的共同帳本紀錄
   let sharedUpdated = 0;
   for (const sb of (sharedBooks || [])) {
     try {
-      const sSnap = await getDocs(collection(db, "sharedBooks", sb.id, "transactions"));
-      sparkQuota.recordRead(Math.max(1, sSnap.docs.length));
+      let sRows = sharedTxByBook.get(sb.id);
+      if (!allSharedFetched.has(sb.id) || !sRows) {
+        const sSnap = await getDocs(collection(db, "sharedBooks", sb.id, "transactions"));
+        sparkQuota.recordRead(Math.max(1, sSnap.docs.length));
+        sRows = sSnap.docs.map(d => ({ id: d.id, ...d.data(), _book: sb.id }));
+        sharedTxByBook.set(sb.id, sRows);
+        allSharedFetched.add(sb.id);
+      }
       const sUpdates = [];
-      sSnap.docs.forEach(d => {
-        const data = d.data();
-        const payer = String(data.payerEmail || "").toLowerCase();
+      sRows.forEach(t => {
+        const payer = String(t.payerEmail || "").toLowerCase();
         if (payer && myMailLower && payer !== myMailLower) return;
         const patch = {};
-        if (data.account && mapRename.has(data.account)) patch.account = resolveFinal(data.account);
-        if (data.toAccount && mapRename.has(data.toAccount)) patch.toAccount = resolveFinal(data.toAccount);
-        if (Object.keys(patch).length) sUpdates.push({ ref: d.ref, id: d.id, patch });
+        if (t.account && mapRename.has(t.account)) patch.account = resolveFinal(t.account);
+        if (t.toAccount && mapRename.has(t.toAccount)) patch.toAccount = resolveFinal(t.toAccount);
+        if (Object.keys(patch).length) sUpdates.push({ ref: doc(db, "sharedBooks", sb.id, "transactions", t.id), tx: t, patch });
       });
       for (let i = 0; i < sUpdates.length; i += 400) {
+        const chunk = sUpdates.slice(i, i + 400);
         const batch = writeBatch(db);
-        sUpdates.slice(i, i + 400).forEach(u => batch.update(u.ref, u.patch));
+        chunk.forEach(u => batch.update(u.ref, u.patch));
         await batch.commit();
-        sparkQuota.recordWrite(Math.min(400, sUpdates.length - i));
+        sparkQuota.recordWrite(chunk.length);
       }
       sharedUpdated += sUpdates.length;
-      const cachedBook = sharedTxByBook.get(sb.id);
-      if (cachedBook) {
-        sUpdates.forEach(u => {
-          const local = cachedBook.find(t => t.id === u.id);
-          if (local) Object.assign(local, u.patch);
-        });
-        if (sb.id === activeBookId) syncActiveSharedTxAlias();
-      }
+      sUpdates.forEach(u => Object.assign(u.tx, u.patch));
+      if (sb.id === activeBookId) syncActiveSharedTxAlias();
     } catch (sbErr) {}
   }
 
-  // 3. 合併所有來源帳戶的快照、卡片連結、貸款、持股與本機記憶
+  // 3. 合併所有來源帳戶的快照、卡片設定、貸款、持股、通知規則與本機記憶
   syncEditorInputsToMemory();
   applyDomOrderToAccounts();
   normalizeOverviewArrays(globalData);
   const accs = globalData.assets.accounts || [];
   let mergedCount = 0;
+  let notifyRulesChanged = false;
 
   mapRename.forEach((rawTarget, fName) => {
     const tName = resolveFinal(rawTarget);
@@ -2935,6 +3051,12 @@ async function executeBatchAccountMerges(pairs, sumSnapshots = true) {
           toAcc.values[k] = round2((Number(toAcc.values[k]) || 0) + addVal);
         }
       }
+      // 保留來源卡的結帳日／繳款日／扣款帳戶設定（若目標帳戶未設定）
+      if (fromAcc.closingDay && !toAcc.closingDay) toAcc.closingDay = fromAcc.closingDay;
+      if (fromAcc.dueDay && !toAcc.dueDay) toAcc.dueDay = fromAcc.dueDay;
+      if (fromAcc.card && typeof fromAcc.card === "object") {
+        toAcc.card = { ...fromAcc.card, ...(toAcc.card || {}) };
+      }
       accs.splice(fromIdx, 1);
       mergedCount++;
     }
@@ -2943,21 +3065,29 @@ async function executeBatchAccountMerges(pairs, sumSnapshots = true) {
     Object.values(portfolioByMonth || {}).forEach(list => {
       if (Array.isArray(list)) list.forEach(stk => { if (stk.account === fName) stk.account = tName; });
     });
+    // 修正：僅移除來源帳戶，絕不把原本可見的目標帳戶反向寫進 hiddenAccounts！
     if (Array.isArray(hiddenAccounts)) {
-      hiddenAccounts = Array.from(new Set(hiddenAccounts.map(x => (x === fName ? tName : x))));
+      hiddenAccounts = hiddenAccounts.filter(x => x !== fName);
     }
     (presetCombos || []).forEach(p => { if (p.account === fName) p.account = tName; });
+    if (Array.isArray(notifyRulesCache)) {
+      notifyRulesCache.forEach(r => { if (r && r.targetAccount === fName) { r.targetAccount = tName; notifyRulesChanged = true; } });
+    }
     try {
       const cbMap = JSON.parse(localStorage.getItem("financeCardBankMapV1") || "{}");
       let changedMap = false;
       Object.keys(cbMap).forEach(k => { if (cbMap[k] === fName) { cbMap[k] = tName; changedMap = true; } });
-      if (cbMap[fName]) { delete cbMap[fName]; changedMap = true; }
+      if (cbMap[fName]) {
+        if (!cbMap[tName]) cbMap[tName] = cbMap[fName];
+        delete cbMap[fName];
+        changedMap = true;
+      }
       if (changedMap) localStorage.setItem("financeCardBankMapV1", JSON.stringify(cbMap));
     } catch (e) {}
     try {
       const exArr = JSON.parse(localStorage.getItem("financeCardGapExcludedV1") || "[]");
       if (Array.isArray(exArr) && exArr.includes(fName)) {
-        localStorage.setItem("financeCardGapExcludedV1", JSON.stringify(Array.from(new Set(exArr.map(x => (x === fName ? tName : x))))));
+        localStorage.setItem("financeCardGapExcludedV1", JSON.stringify(exArr.filter(x => x !== fName)));
       }
     } catch (e) {}
     try {
@@ -2973,6 +3103,12 @@ async function executeBatchAccountMerges(pairs, sumSnapshots = true) {
     } catch (e) {}
   });
 
+  if (notifyRulesChanged && currentUser) {
+    try {
+      await setDoc(doc(db, "users", uid, "settings", "preferences"), { notifyRules: notifyRulesCache }, { merge: true });
+      sparkQuota.recordWrite(1);
+    } catch (e) {}
+  }
   await savePreferences();
   await saveOverviewCloud();
   return { mergedCount, txUpdated: pUpdates.length + sharedUpdated };
@@ -2995,19 +3131,20 @@ async function openMergeAccountsSheet() {
     return window.showToast("至少需要 2 個帳戶才能進行合併", true);
   }
   const suggestedPairs = suggestExistingDuplicateAccounts(visibleAccs);
+  const defaultCheckedCnt = suggestedPairs.filter(p => p.autoCheck).length;
   const optsHtml = visibleAccs.map(a => `<option value="${window.esc(a.name)}">[${window.esc(a.category || "其他")}] ${window.esc(a.name)} · ${detectAccountCurrency(a)}</option>`).join("");
   const batchBoxHtml = suggestedPairs.length ? `
     <div class="p-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 space-y-2">
       <div class="flex items-center justify-between gap-2">
-        <div class="font-bold text-amber-400">智慧偵測：疑似重複帳戶／信用卡（${suggestedPairs.length} 組）</div>
+        <div class="font-bold text-amber-400">智慧偵測：同類別疑似重複帳戶／信用卡（${suggestedPairs.length} 組）</div>
         <button type="button" id="mrg-batch-toggle-all" class="text-[11px] font-bold text-cyan-400">全選／全不選</button>
       </div>
-      <div class="text-[11px] text-slate-300">系統已依名稱與幣別自動建議合併方向，只需確認勾選即可一鍵批次合併（單次查詢節省免費額度）。</div>
+      <div class="text-[11px] text-slate-300">已嚴格隔離銀行與信用卡（絕不跨類別誤併）；僅極高相似度（≥90%）預設勾選，請確認後一鍵批次合併。</div>
       <div class="space-y-1.5 max-h-40 overflow-y-auto" id="mrg-batch-list">
         ${suggestedPairs.map((p, idx) => `
           <label class="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-900/40 border cursor-pointer">
             <div class="flex items-center gap-2 min-w-0">
-              <input type="checkbox" class="mrg-batch-chk" data-idx="${idx}" checked>
+              <input type="checkbox" class="mrg-batch-chk" data-idx="${idx}" ${p.autoCheck ? "checked" : ""}>
               <div class="min-w-0">
                 <div class="font-bold truncate">${window.esc(p.source)} <span class="text-cyan-400">→ 併入 →</span> ${window.esc(p.target)}</div>
                 <div class="text-[10px] text-slate-400">${window.esc(p.reason)} · ${window.esc(p.currency)}</div>
@@ -3016,7 +3153,7 @@ async function openMergeAccountsSheet() {
           </label>
         `).join("")}
       </div>
-      <button type="button" id="mrg-batch-exec-btn" class="w-full py-2.5 rounded-xl btn-primary font-bold">一鍵批次合併已勾選項目（${suggestedPairs.length} 組）</button>
+      <button type="button" id="mrg-batch-exec-btn" class="w-full py-2.5 rounded-xl btn-primary font-bold">一鍵批次合併已勾選項目（${defaultCheckedCnt} 組）</button>
     </div>
   ` : "";
 
@@ -3171,7 +3308,9 @@ document.getElementById("btn-edit-accounts").addEventListener("click", () => {
 document.getElementById("btn-apply-accounts").addEventListener("click", async () => {
   syncEditorInputsToMemory();
   applyDomOrderToAccounts();
-  await saveOverviewCloud(); document.getElementById("accounts-modal").classList.add("hidden");
+  const saved = await saveOverviewCloud();
+  if (saved === false) return;
+  document.getElementById("accounts-modal").classList.add("hidden");
   renderAll(); window.showToast("已更新帳戶順序與快照餘額");
 });
 
