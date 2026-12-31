@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "finance-pwa-v2-";
-const CACHE_NAME = CACHE_PREFIX + "7";
+const CACHE_NAME = CACHE_PREFIX + "8";
 const CDN_CACHE = "finance-cdn-v2";
 const CORE_ASSETS = [
   "./index.html",
@@ -7,7 +7,7 @@ const CORE_ASSETS = [
   "./js/utils.js?v=3",
   "./js/core.js?v=6",
   "./quick-entry.js?v=47",
-  "./stage3-addons.js?v=46",
+  "./stage3-addons.js?v=47",
   "./features.js?v=9",
   "./modern-theme.css?v=25",
   "./themes.css?v=3",

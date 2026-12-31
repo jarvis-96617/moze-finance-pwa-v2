@@ -2531,10 +2531,8 @@ async function openHealthCheckModal(opts = {}) {
 }
 
 /* =====================================================================
-   App 內建完整使用說明書（全新手／MOZE與他牌轉移／iPhone捷徑自動化／免費額度FAQ）
+   App 內建完整使用說明書（全新手／他牌轉移／iPhone捷徑自動化／免費額度FAQ）
    ===================================================================== */
-const IPHONE_SHORTCUT_REF_URL = "https://www.icloud.com/shortcuts/cefe63b13c9d40c18f63ed52463a73fa";
-
 function openAppManualModal(initialTab = "beginner") {
   let activeTab = ["beginner", "migration", "shortcut", "faq"].includes(initialTab) ? initialTab : "beginner";
   let m = document.getElementById("app-manual-modal");
@@ -2634,52 +2632,112 @@ function openAppManualModal(initialTab = "beginner") {
         showMozeReconciliationModal(null);
       });
     } else if (activeTab === "shortcut") {
+      const st = window.__FINANCE_APP__?.getState?.() || {};
+      const myUid = auth.currentUser?.uid || (st.currentUser?.uid && st.currentUser.uid !== "offline-cache" ? st.currentUser.uid : "");
+      const myToken = st.userProfile?.shortcutToken || document.getElementById("cfg-shortcut-token")?.value || "";
+      const myGasUrl = st.userProfile?.gasUrl || document.getElementById("cfg-gas-url")?.value || "";
+      const appUrl = (typeof location !== "undefined" && location.origin && location.pathname)
+        ? `${location.origin}${location.pathname}`
+        : "";
+      const copyText = async (val, label) => {
+        if (!val) return window.showToast(`尚未取得 ${label}，請先登入後再試`, true);
+        try {
+          await navigator.clipboard.writeText(val);
+          window.showToast(`已複製 ${label}`);
+        } catch {
+          const ta = document.createElement("textarea");
+          ta.value = val;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); window.showToast(`已複製 ${label}`); } catch { window.showToast("複製失敗，請手動選取複製", true); }
+          ta.remove();
+        }
+      };
+
       body.innerHTML = `
-        <div class="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2">
-          <div class="flex items-center justify-between gap-2 flex-wrap">
-            <div class="font-bold text-sm text-amber-400">iPhone 捷徑自動化：刷卡通知自動提醒記帳＋防重複</div>
-            <a href="${IPHONE_SHORTCUT_REF_URL}" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-xl btn-primary font-bold text-[11px] inline-flex items-center gap-1">開啟參考 iPhone 捷徑 ↗</a>
-          </div>
+        <div class="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-1.5">
+          <div class="font-bold text-sm text-amber-400">VALT iPhone 捷徑自動化：刷卡通知提醒記帳＋自動防重複</div>
           <p class="text-slate-300">
             支援在收到<b>銀行 App、行動支付（Apple Pay／LINE Pay／街口／全支付）或 LINE 刷卡通知</b>時，透過 iOS 捷徑自動化於<b>通知欄即時提醒記帳</b>並送入 VALT 草稿箱；同一筆消費若同時跳出多個通知，系統會<b>自動標記為重複</b>！
           </p>
         </div>
 
-        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
-          <div class="font-bold text-sm text-cyan-400">步驟一：匯入捷徑並取得 VALT 專屬金鑰</div>
-          <ol class="list-decimal pl-4 space-y-1 text-slate-300">
-            <li>在 iPhone 上點擊上方「<b>開啟參考 iPhone 捷徑</b>」按鈕（<code>icloud.com/shortcuts/...</code>）加入您的「捷徑」App。</li>
-            <li>回到 VALT「<b>更多 → 自訂分類・進階整合</b>」，展開「進階整合」複製您的 <b>UID</b> 與 <b>iOS 捷徑專屬 Token</b>，貼入捷徑設定欄位即可完成綁定。</li>
-          </ol>
-          <div class="pt-1 flex gap-2">
-            <button type="button" id="manual-goto-token" class="px-3 py-1.5 rounded-xl btn-secondary font-bold text-cyan-400">前往複製 UID 與 Token</button>
-            <button type="button" id="manual-goto-drafts" class="px-3 py-1.5 rounded-xl btn-secondary font-bold text-amber-400">開啟通知草稿箱</button>
+        <div class="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/25 space-y-2">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="font-bold text-sm text-cyan-400">步驟一：一鍵複製「目前登入帳號」專屬設定</div>
+            <span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-bold">各帳號獨立隔離・不外洩</span>
+          </div>
+          <div class="text-[11px] text-slate-300">每位親友登入自己帳號後，系統都會自動產生獨立的 <b>UID</b> 與 <b>iOS 捷徑專屬 Token</b>，草稿箱與帳務完全互不干擾。</div>
+          <div class="space-y-1.5">
+            <div class="flex items-center gap-1.5">
+              <span class="text-[11px] text-slate-400 w-14 shrink-0">UID</span>
+              <input type="text" readonly value="${escHtml(myUid || "請先登入帳號")}" class="flex-1 min-w-0 px-2 py-1 rounded-lg font-mono text-[11px]">
+              <button type="button" id="manual-copy-uid" class="px-2.5 py-1 rounded-lg btn-secondary font-bold text-[11px] shrink-0">複製</button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[11px] text-slate-400 w-14 shrink-0">Token</span>
+              <input type="text" readonly value="${escHtml(myToken || "登入連網後自動產生")}" class="flex-1 min-w-0 px-2 py-1 rounded-lg font-mono text-[11px]">
+              <button type="button" id="manual-copy-token" class="px-2.5 py-1 rounded-lg btn-secondary font-bold text-[11px] shrink-0">複製</button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[11px] text-slate-400 w-14 shrink-0">VALT 網址</span>
+              <input type="text" readonly value="${escHtml(appUrl)}" class="flex-1 min-w-0 px-2 py-1 rounded-lg font-mono text-[11px]">
+              <button type="button" id="manual-copy-url" class="px-2.5 py-1 rounded-lg btn-secondary font-bold text-[11px] shrink-0">複製</button>
+            </div>
+          </div>
+          <div class="pt-1 flex flex-wrap gap-2">
+            <button type="button" id="manual-copy-json" class="px-3 py-1.5 rounded-xl btn-primary font-bold text-[11px]">一鍵複製捷徑參數 JSON</button>
+            <button type="button" id="manual-goto-token" class="px-3 py-1.5 rounded-xl btn-secondary font-bold text-cyan-400 text-[11px]">進階設定／重設 Token</button>
+            <button type="button" id="manual-goto-drafts" class="px-3 py-1.5 rounded-xl btn-secondary font-bold text-amber-400 text-[11px]">開啟通知草稿箱</button>
           </div>
         </div>
 
         <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
-          <div class="font-bold text-sm text-cyan-400">步驟二：設定 iPhone 個人自動化（刷卡自動觸發通知欄提醒）</div>
+          <div class="font-bold text-sm text-cyan-400">步驟二：在 iPhone 建立去識別化「VALT 記帳提醒」捷徑</div>
           <ol class="list-decimal pl-4 space-y-1 text-slate-300">
-            <li>開啟 iPhone 內建「<b>捷徑</b>」App → 切換底部「<b>自動化</b>」分頁 → 點右上角「<b>＋</b>」建立個人自動化。</li>
-            <li>依您常用的消費方式新增觸發條件（可同時建立多組）：
+            <li>開啟 iPhone 內建「<b>捷徑</b>」App → 點右上角「<b>＋</b>」新增捷徑，命名為 <code>VALT 記帳提醒</code>（完全純淨無第三方字樣）。</li>
+            <li><b>通知欄快速提醒（必備）</b>：加入「<b>顯示通知</b>」動作，標題填 <code>VALT 記帳提醒</code>，內容帶入「捷徑輸入（交易金額／商家）」，並於點選通知後加入「<b>打開 URL</b>」貼上上方 <b>VALT 網址</b>。</li>
+            <li><b>自動寫入草稿箱（選配進階）</b>：若已設定 GAS 接收端點，再加入「<b>取得 URL 內容</b>」（方法選 <code>POST</code>、主體選 <code>JSON</code>），欄位填入上方複製的 <code>uid</code>、<code>token</code>、<code>rawText</code>（通知內容）與 <code>sourceApp</code>（如 Apple Pay / 銀行App / LINE）。</li>
+          </ol>
+        </div>
+
+        <div class="p-3 rounded-2xl bg-slate-800/40 border space-y-1.5">
+          <div class="font-bold text-sm text-cyan-400">步驟三：設定 iPhone 個人自動化（刷卡自動觸發）</div>
+          <ol class="list-decimal pl-4 space-y-1 text-slate-300">
+            <li>切到「捷徑」底部「<b>自動化</b>」分頁 → 點右上角「<b>＋</b>」建立個人自動化（可同時建立多組）：
               <div class="pl-2 mt-1 space-y-0.5 text-[11px] text-slate-300">
                 <div>• <b>Apple Pay 感應刷卡</b>：選「<b>交易</b>」→ 勾選所有常用卡片 → 選「<b>立即執行</b>」。</div>
-                <div>• <b>LINE Pay／街口／銀行 App 付款</b>：選「<b>App</b>」→ 勾選 LINE Pay、街口支付、各銀行 App → 選「<b>已關閉</b>」並選「<b>立即執行</b>」（付完切回畫面立刻在通知欄提醒記帳）。</div>
-                <div>• <b>銀行刷卡簡訊／Email 通知</b>：選「<b>訊息</b>」或「<b>電子郵件</b>」→ 寄件人或包含文字填「消費／刷卡／NT$」→ 選「<b>立即執行</b>」。</div>
+                <div>• <b>LINE Pay／街口／全支付／銀行 App 付款</b>：選「<b>App</b>」→ 勾選常用支付與銀行 App → 選「<b>已關閉</b>」並選「<b>立即執行</b>」。</div>
+                <div>• <b>銀行刷卡簡訊／Email 通知</b>：選「<b>訊息</b>」或「<b>電子郵件</b>」→ 包含文字填「消費／刷卡／NT$」→ 選「<b>立即執行</b>」。</div>
               </div>
             </li>
-            <li>動作選擇「<b>執行捷徑</b>」→ 挑選您剛剛匯入的記帳捷徑，並確認已允許「通知」權限，刷卡後手機通知欄就會自動彈出記帳提醒！</li>
+            <li>動作選擇「<b>執行捷徑</b>」→ 選 <code>VALT 記帳提醒</code>，確認已開啟「通知」權限即完成！</li>
           </ol>
         </div>
 
         <div class="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
-          <div class="font-bold text-sm text-emerald-400">步驟三：銀行 App＋行動支付＋LINE 同時通知自動防重複</div>
+          <div class="font-bold text-sm text-emerald-400">步驟四：銀行 App＋行動支付＋LINE 同時通知自動防重複</div>
           <div class="text-slate-300 space-y-1">
             <div>• 刷卡時常見 <b>Apple Pay／LINE Pay</b>、<b>銀行 App</b> 與 <b>LINE 銀行官方帳號</b>在幾秒內同時推播同一筆消費。</div>
             <div>• VALT 草稿箱內建<b> 5 分鐘同金額多重通知去重引擎</b>：自動辨識來源通道（<code>行動支付</code>／<code>銀行App</code>／<code>LINE通知</code>），保留資訊最完整的一筆為<b>主筆</b>，其餘自動標記為<b>「重複（自動標記）」</b>。</div>
-            <div>• 您只需點擊主筆「<b>標記/入帳</b>」，系統會<b>自動連同該筆的重複通知一併消除</b>；也可點上方「<b>一鍵清除重複</b>」批次整理，完全不用手動一筆筆刪！</div>
+            <div>• 點擊主筆「<b>標記/入帳</b>」會自動把該筆的重複通知一併消除；也可點上方「<b>一鍵清除重複</b>」批次整理！</div>
           </div>
         </div>`;
+      body.querySelector("#manual-copy-uid")?.addEventListener("click", () => copyText(myUid, "UID"));
+      body.querySelector("#manual-copy-token")?.addEventListener("click", () => copyText(myToken, "iOS 捷徑專屬 Token"));
+      body.querySelector("#manual-copy-url")?.addEventListener("click", () => copyText(appUrl, "VALT 網址"));
+      body.querySelector("#manual-copy-json")?.addEventListener("click", () => {
+        const cfg = JSON.stringify({
+          uid: myUid,
+          token: myToken,
+          appUrl,
+          gasUrl: myGasUrl || "",
+          action: "addDraft"
+        }, null, 2);
+        copyText(cfg, "捷徑參數 JSON");
+      });
       body.querySelector("#manual-goto-token")?.addEventListener("click", () => {
         m.classList.add("hidden");
         document.getElementById("btn-open-manage")?.click();
