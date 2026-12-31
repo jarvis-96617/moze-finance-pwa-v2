@@ -1,7 +1,7 @@
 name: Build Tailwind CSS
 on:
   push:
-    branches: [main]
+    branches: [main, v2-initial]
     paths: ["index.html", "*.js", "js/**/*.js", "tailwind.config.js", "src/input.css", "package.json"]
   workflow_dispatch:
 permissions:
